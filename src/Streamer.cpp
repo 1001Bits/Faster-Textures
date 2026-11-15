@@ -1933,7 +1933,19 @@ namespace {
     // Beside the game rather than in Data, which mod managers redirect, and on its disk if it can be.
     void OpenCache(const ArchiveIndex::Index& a_index, const std::filesystem::path& a_gameFolder) {
         g_archiveIds.reserve(a_index.archives.size());
-        for (const auto& archive : a_index.archives) g_archiveIds.push_back(TailCache::ArchiveId(archive.handle, archive.name));
+        std::vector<TailCache::Archive> live;
+        for (const auto& archive : a_index.archives) {
+            g_archiveIds.push_back(TailCache::ArchiveId(archive.handle, archive.name));
+            // Where it really is: under Mod Organizer the handle leads past the virtual Data folder to the mod's own folder,
+            // which another profile can still reach, so its tails are kept while that profile plays.
+            std::filesystem::path real;
+            std::wstring buffer(1024, L'\0');
+            if (const auto length = GetFinalPathNameByHandleW(archive.handle, buffer.data(), static_cast<DWORD>(buffer.size()), FILE_NAME_NORMALIZED); length > 0 && length < buffer.size()) {
+                buffer.resize(length);
+                real = buffer;
+            }
+            live.push_back({g_archiveIds.back(), std::string(archive.name), std::move(real)});
+        }
 
         std::vector<std::filesystem::path> folders;
         if (!g_settings.cacheFolder.empty()) folders.emplace_back(std::filesystem::u8path(g_settings.cacheFolder));
@@ -1946,7 +1958,7 @@ namespace {
 
         auto cache = std::make_unique<TailCache::Store>();
         for (const auto& folder : folders) {
-            if (!cache->Open(folder, (std::numeric_limits<std::uint64_t>::max)(), g_archiveIds)) continue;  // no limit: only a full disk stops it
+            if (!cache->Open(folder, (std::numeric_limits<std::uint64_t>::max)(), live)) continue;  // no limit: only a full disk stops it
             const auto figures = cache->Current();
             SKSE::log::info("[stream] small mips cache in {}: {} textures, {:.0f} MiB", Utf8(folder), figures.entries, MiB(figures.bytes));
             g_cacheFolderInUse.store(std::make_shared<const std::string>(Utf8(folder)), std::memory_order_release);

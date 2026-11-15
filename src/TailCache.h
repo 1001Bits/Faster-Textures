@@ -22,6 +22,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -62,6 +64,24 @@ namespace TailCache {
         return XXH64(facts.data(), sizeof(facts), XXH64(lower.data(), lower.size(), 0));
     }
 
+    // An archive in use and where it really is: under Mod Organizer the game sees its virtual Data folder, and another
+    // profile's archives are only found at their real place. No path: nothing to check it against later.
+    struct Archive {
+        std::uint64_t id{};
+        std::string name;
+        std::filesystem::path path;
+    };
+
+    // Whether the archive recorded under a_id is still at a_path, unchanged.
+    [[nodiscard]] inline bool StillThere(std::uint64_t a_id, const std::string& a_name, const std::filesystem::path& a_path) {
+        if (a_id == 0 || a_path.empty()) return false;
+        const HANDLE file = CreateFileW(a_path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        const bool same = ArchiveId(file, a_name) == a_id;
+        CloseHandle(file);
+        return same;
+    }
+
     [[nodiscard]] inline What WhatOf(const ArchiveTail::Head& a_head, const MipTail::Plan& a_plan) {
         return {XXH64(a_head.dds.data(), a_head.dds.size(), 0), a_head.original, static_cast<std::uint32_t>(a_plan.tailOffset), static_cast<std::uint32_t>(a_plan.tailBytes)};
     }
@@ -78,12 +98,20 @@ namespace TailCache {
         Store& operator=(const Store&) = delete;
         ~Store() { Close(); }
 
-        // Opens what is there, or starts anew. a_live are the archives in use: when
-        // over a quarter of the file is tails of other archives or replaced ones, it
-        // starts anew too, as nothing else ever reclaims them. A full disk stops it
-        // growing at the first write that fails. False leaves no store: a folder that
-        // cannot be written, or another running game holding it.
+        // Opens what is there, or starts anew. a_live are the archives in use. Tails of
+        // archives not in use are kept while the archive is still where it was seen,
+        // unchanged: another Mod Organizer profile's, say. When over a quarter of the
+        // file is tails of archives gone or replaced, it starts anew, as nothing else
+        // ever reclaims them. A full disk stops it growing at the first write that
+        // fails. False leaves no store: a folder that cannot be written, or another
+        // running game holding it.
         [[nodiscard]] bool Open(const std::filesystem::path& a_folder, std::uint64_t a_maxBytes, const std::vector<std::uint64_t>& a_live) {
+            std::vector<Archive> live;
+            for (const auto id : a_live) live.push_back({id, {}, {}});
+            return Open(a_folder, a_maxBytes, live);
+        }
+
+        [[nodiscard]] bool Open(const std::filesystem::path& a_folder, std::uint64_t a_maxBytes, const std::vector<Archive>& a_live) {
             std::error_code error;
             std::filesystem::create_directories(a_folder, error);
             const auto records = a_folder / "tails.idx";
@@ -95,10 +123,23 @@ namespace TailCache {
                 CloseHandles();
                 return false;
             }
-            if (!Load(a_live) && !Reset()) {
-                CloseHandles();
-                return false;
+            archivesFile_ = a_folder / "archives.txt";
+            auto known = ReadArchives();
+            std::unordered_set<std::uint64_t> liveIds;
+            for (const auto& archive : a_live) liveIds.insert(archive.id);
+            std::erase_if(known, [&](const Archive& a_archive) { return liveIds.contains(a_archive.id) || !StillThere(a_archive.id, a_archive.name, a_archive.path); });
+            std::unordered_set<std::uint64_t> elsewhere;
+            for (const auto& archive : known) elsewhere.insert(archive.id);
+            if (!Load(liveIds, elsewhere)) {
+                if (!Reset()) {
+                    CloseHandles();
+                    return false;
+                }
+                known.clear();
             }
+            for (const auto& archive : a_live)
+                if (!archive.path.empty()) known.push_back(archive);
+            WriteArchives(known);
             maxBytes_ = a_maxBytes;
             stop_ = false;
             writer_ = std::thread([this] { Writing(); });
@@ -263,7 +304,59 @@ namespace TailCache {
         }
 
         // False to start anew.
-        bool Load(const std::vector<std::uint64_t>& a_live) {
+        // archives.txt: one line per archive seen, "id<TAB>name<TAB>path" (UTF-8), for checking later whether it is still there.
+        std::vector<Archive> ReadArchives() const {
+            std::vector<Archive> archives;
+            const HANDLE file = CreateFileW(archivesFile_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return archives;
+            LARGE_INTEGER size{};
+            std::string text;
+            if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (16ll << 20)) {
+                text.resize(static_cast<std::size_t>(size.QuadPart));
+                DWORD read = 0;
+                if (!ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr)) read = 0;
+                text.resize(read);
+            }
+            CloseHandle(file);
+            for (std::size_t at = 0; at < text.size();) {
+                const auto end = std::min(text.find('\n', at), text.size());
+                const std::string_view line(text.data() + at, end - at);
+                at = end + 1;
+                const auto tab1 = line.find('\t');
+                const auto tab2 = tab1 == std::string_view::npos ? tab1 : line.find('\t', tab1 + 1);
+                if (tab2 == std::string_view::npos) continue;
+                Archive archive;
+                archive.id = std::strtoull(std::string(line.substr(0, tab1)).c_str(), nullptr, 16);
+                archive.name = std::string(line.substr(tab1 + 1, tab2 - tab1 - 1));
+                auto path = line.substr(tab2 + 1);
+                if (!path.empty() && path.back() == '\r') path.remove_suffix(1);
+                archive.path = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+                if (archive.id != 0 && !archive.path.empty()) archives.push_back(std::move(archive));
+            }
+            return archives;
+        }
+
+        void WriteArchives(const std::vector<Archive>& a_archives) const {
+            std::string text;
+            for (const auto& archive : a_archives) {
+                const auto path = archive.path.u8string();
+                char id[17]{};
+                std::snprintf(id, sizeof(id), "%016llx", static_cast<unsigned long long>(archive.id));
+                text += id;
+                text += '\t';
+                text += archive.name;
+                text += '\t';
+                text.append(reinterpret_cast<const char*>(path.data()), path.size());
+                text += '\n';
+            }
+            const HANDLE file = CreateFileW(archivesFile_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return;  // only costs checking later: those tails then count as gone
+            DWORD written = 0;
+            WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+            CloseHandle(file);
+        }
+
+        bool Load(const std::unordered_set<std::uint64_t>& a_live, const std::unordered_set<std::uint64_t>& a_elsewhere) {
             LARGE_INTEGER recordBytes{}, dataBytes{};
             if (!GetFileSizeEx(records_, &recordBytes) || !GetFileSizeEx(write_, &dataBytes)) return false;
             if (recordBytes.QuadPart < static_cast<LONGLONG>(kMagic.size()) || recordBytes.QuadPart > (1ll << 30)) return false;
@@ -274,7 +367,7 @@ namespace TailCache {
             if (!ReadFile(records_, raw.data(), static_cast<DWORD>(raw.size()), &read, &start) || read != raw.size()) return false;
             if (std::memcmp(raw.data(), kMagic.data(), kMagic.size()) != 0) return false;
 
-            const std::unordered_set<std::uint64_t> live(a_live.begin(), a_live.end());
+            const auto& live = a_live;
             std::uint64_t at = kMagic.size(), end = 0, stale = 0;
             for (; at + sizeof(Record) <= raw.size(); at += sizeof(Record)) {
                 Record record;
@@ -282,7 +375,8 @@ namespace TailCache {
                 if (record.check != CheckOf(record) || record.at + record.tailBytes > static_cast<std::uint64_t>(dataBytes.QuadPart)) break;
                 end = std::max(end, record.at + record.tailBytes);
                 if (!live.contains(record.archive)) {
-                    stale += record.tailBytes;
+                    // Not in use now: kept for when it is again, if it is still where it was seen.
+                    if (!a_elsewhere.contains(record.archive)) stale += record.tailBytes;
                     continue;
                 }
                 const Key key{record.archive, record.offset};
@@ -330,6 +424,7 @@ namespace TailCache {
         }
 
         HANDLE records_ = INVALID_HANDLE_VALUE, write_ = INVALID_HANDLE_VALUE, read_ = INVALID_HANDLE_VALUE;
+        std::filesystem::path archivesFile_;
         std::uint64_t maxBytes_ = 0, recordsAt_ = 0;
 
         mutable std::shared_mutex slotsLock_;

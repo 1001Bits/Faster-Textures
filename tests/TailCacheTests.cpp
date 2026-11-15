@@ -229,6 +229,51 @@ namespace {
             std::filesystem::remove_all(folder4);
         }
 
+        // Another Mod Organizer profile: an archive not in use but still where it was seen keeps its tails, however many;
+        // once that archive changes, they count as stale again.
+        {
+            const auto folder6 = NewFolder("profiles");
+            std::filesystem::create_directories(folder6);
+            const auto archivePath = folder6 / "OtherProfile.bsa";
+            const auto identity = [&] {
+                const HANDLE file = CreateFileW(archivePath.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                const auto id = TailCache::ArchiveId(file, "OtherProfile.bsa");
+                CloseHandle(file);
+                return id;
+            };
+            std::ofstream(archivePath, std::ios::binary) << "first version";
+            const auto id = identity();
+            Require(id != 0, "the archive has an identity");
+            const std::vector<TailCache::Archive> withIt{{id, "OtherProfile.bsa", archivePath}}, without{};
+            const TailCache::Key key{id, 4096};
+            const auto big = Content(900000, 6, 40);
+            {
+                TailCache::Store store;
+                Require(store.Open(folder6, 1u << 30, withIt), "opens in the first profile");
+                store.Add(key, WhatFor(big), big.data());
+                store.Drain();
+            }
+            {
+                TailCache::Store store;
+                Require(store.Open(folder6, 1u << 30, without), "opens in a profile without that archive");
+                Require(!store.Has(key, WhatFor(big)), "an archive not in use is not offered");
+                Require(store.Current().bytes == big.size(), "its tails are kept although they are all of the file");
+            }
+            {
+                TailCache::Store store;
+                Require(store.Open(folder6, 1u << 30, withIt), "back in the first profile");
+                Require(Matches(store, key, WhatFor(big), big), "its tails are there again");
+            }
+            std::ofstream(archivePath, std::ios::binary | std::ios::app) << ", updated";
+            Require(identity() != id, "an updated archive is another");
+            {
+                TailCache::Store store;
+                Require(store.Open(folder6, 1u << 30, without), "opens after the archive changed");
+                Require(store.Current().entries == 0 && store.Current().bytes == 0, "a changed archive's tails are cleared");
+            }
+            std::filesystem::remove_all(folder6);
+        }
+
         // The limit.
         {
             const auto folder5 = NewFolder("limit");
