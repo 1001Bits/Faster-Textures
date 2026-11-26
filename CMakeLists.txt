@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.23)
 
-project(FasterTextures VERSION 1.0.3 LANGUAGES CXX)
+project(FasterTextures VERSION 1.0.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,6 +30,7 @@ add_commonlibsse_plugin(
         src/SmfMenu.cpp
         src/SmfMenu.h
         src/SourceIdentity.h
+        src/StreamLiveness.h
         src/DownscalerRules.h
         src/GpuCompletion.h
         src/Logging.cpp

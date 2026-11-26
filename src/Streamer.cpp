@@ -9,6 +9,7 @@
 #include "LoadQueueProbe.h"
 #endif
 #include "MipTail.h"
+#include "StreamLiveness.h"
 #include "TailCache.h"
 
 #include "FasterArchives/RuntimePolicy.h"
@@ -895,6 +896,14 @@ namespace {
         const auto original = g_originalCreate.load(std::memory_order_acquire);
         auto* real = a_texture ? a_texture->resourceStream : nullptr;
         if (!real) return original(a_manager, a_texture);
+        if (!StreamLiveness::LooksAlive(real, g_gameImageStart, g_gameImageEnd)) {
+            // Loading it would call into freed memory, in the game's code if not here: the texture keeps what it had.
+            const char* name = a_texture->name.c_str();
+            SKSE::log::warn("[stream] the file stream of {} was already freed by something else; it is not loaded, rather than crash",
+                            name && *name ? name : "a texture without a name");
+            Add(&Totals::failed, 1);
+            return;
+        }
 
         const BusyScope busy;
 #ifdef FASTER_TEXTURES_BENCH
