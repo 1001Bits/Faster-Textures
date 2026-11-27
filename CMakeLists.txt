@@ -31,6 +31,7 @@ add_commonlibsse_plugin(
         src/SmfMenu.h
         src/SourceIdentity.h
         src/StreamLiveness.h
+        src/LoadScreenTextures.h
         src/DownscalerRules.h
         src/GpuCompletion.h
         src/Logging.cpp

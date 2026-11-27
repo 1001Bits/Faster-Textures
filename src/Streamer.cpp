@@ -4,6 +4,7 @@
 #include "DownscalerRules.h"
 #include "GpuCompletion.h"
 #include "HookPublication.h"
+#include "LoadScreenTextures.h"
 #ifdef FASTER_TEXTURES_BENCH
 #include "LoadProfiler.h"
 #include "LoadQueueProbe.h"
@@ -249,9 +250,16 @@ namespace {
 
     enum class Eligible { kYes, kUnnamed, kExcluded };
 
+    // The textures the load order's loading screens show, once read at data load (CollectLoadScreenTextures). Never freed.
+    std::atomic<const LoadScreenTextures::Set*> g_loadScreenTextures{nullptr};
+
     // Which lists a path is on, as bits.
     std::uint8_t PathBits(std::string_view a_lowerPath) {
         std::uint8_t bits = 0;
+        if (const auto* shown = g_loadScreenTextures.load(std::memory_order_acquire)) {
+            const auto path = a_lowerPath.starts_with("data\\") ? a_lowerPath.substr(5) : a_lowerPath;
+            if (shown->contains(path)) bits |= kExcludedBit;
+        }
         for (const auto& part : g_settings.exclude)
             if (a_lowerPath.find(part) != std::string_view::npos) {
                 bits |= kExcludedBit;
@@ -2110,6 +2118,86 @@ namespace {
         g_excludedPaths.store(paths.release(), std::memory_order_release);
         if (!fillItems.empty()) FillCache(*published, std::move(fillItems));
     }
+
+    // ── Loading screens ──────────────────────────────────────────────────────
+    //
+    // Reads every loading screen's model and makes the textures it names load whole, wherever the mod keeps them. Once,
+    // after data load, on a thread of its own. Named textures are matched by PathBits from then on; archive entries,
+    // whose textures often come without a name, get the bit in the path table, which is patched in place when it was
+    // built before the set existed (and built with it otherwise).
+    void CollectLoadScreenTextures() {
+        const auto started = Qpc();
+        auto* handler = RE::TESDataHandler::GetSingleton(false);
+        if (!handler) return;
+        std::unordered_set<std::string> models;
+        std::size_t screens = 0;
+        for (auto* screen : handler->GetFormArray<RE::TESLoadScreen>()) {
+            if (!screen || !screen->loadNIFData || !screen->loadNIFData->loadNIF) continue;
+            ++screens;
+            // A loading screen's model is a static object; its model is a base at a fixed place, so no RTTI cast is
+            // needed (the game's RTTI addresses are among what 1.7 moved).
+            auto* bound = screen->loadNIFData->loadNIF;
+            if (bound->GetFormType() != RE::FormType::Static) continue;
+            const RE::TESModel* model = static_cast<RE::TESObjectSTAT*>(bound);
+            const char* path = model->GetModel();
+            if (!path || !*path) continue;
+            std::string nif;
+            for (const char* c = path; *c; ++c) nif.push_back(*c == '/' ? '\\' : *c >= 'A' && *c <= 'Z' ? static_cast<char>(*c + 32) : *c);
+            models.insert(nif.starts_with("meshes\\") ? nif : "meshes\\" + nif);
+        }
+
+        auto* shown = new LoadScreenTextures::Set;  // never freed: read without a lock for the rest of the game
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::string> found;
+        std::size_t read = 0;
+        for (const auto& model : models) {
+            RE::BSResourceNiBinaryStream stream(model);
+            if (!stream.good() || !stream.stream) continue;
+            const auto size = stream.stream->totalSize;
+            if (size == 0 || size > (32u << 20)) continue;  // no loading screen model is this large
+            bytes.resize(size);
+            if (!stream.read(bytes.data(), size)) continue;
+            ++read;
+            found.clear();
+            LoadScreenTextures::FromNif(bytes, found);
+            for (auto& texture : found) shown->insert(std::move(texture));
+        }
+        g_loadScreenTextures.store(shown, std::memory_order_release);
+        SKSE::log::info("[stream] loading screens: {} in the load order, {} models read, {} textures they show load whole, in {:.0f} ms", screens, read, shown->size(),
+                        1000.0 * QpcSeconds(Qpc() - started));
+        if (shown->empty()) return;
+
+        // The archive path table: built at start-up, most likely before this set.
+        const std::vector<ArchiveTail::PathEntry>* table = nullptr;
+        for (int i = 0; i < 1200 && !(table = g_excludedPaths.load(std::memory_order_acquire)); ++i) std::this_thread::sleep_for(100ms);
+        if (!table) return;
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const auto data = std::filesystem::path(exe).parent_path() / "Data";
+        auto& entries = *const_cast<std::vector<ArchiveTail::PathEntry>*>(table);  // made non-const by BuildIndex; only bits change
+        std::size_t marked = 0;
+        std::error_code error;
+        for (const auto& file : std::filesystem::directory_iterator(data, error)) {
+            auto extension = file.path().extension().wstring();
+            for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
+            if (extension != L".bsa") continue;
+            std::vector<ArchiveTail::PathEntry> hits;
+            const auto match = [&](std::string_view a_path) -> std::uint8_t { return shown->contains(a_path) ? 1 : 0; };
+            if (!ArchiveTail::AddArchivePaths(file.path(), match, hits)) continue;
+            for (const auto& hit : hits) {
+                if (hit.match == 0) continue;
+                // Entries are sorted by offset; another archive's entry at the same offset and size gets the bit too, which
+                // only means it loads whole.
+                auto it = std::lower_bound(entries.begin(), entries.end(), hit.offset, [](const auto& a_entry, std::uint32_t a_offset) { return a_entry.offset < a_offset; });
+                for (; it != entries.end() && it->offset == hit.offset; ++it) {
+                    if (it->size != hit.size) continue;
+                    std::atomic_ref<std::uint8_t>(it->match).fetch_or(kExcludedBit, std::memory_order_relaxed);
+                    ++marked;
+                }
+            }
+        }
+        if (marked != 0) SKSE::log::info("[stream] loading screens: {} of their textures are in archives", marked);
+    }
 }
 
 void Streamer::Install() {
@@ -2229,6 +2317,15 @@ void Streamer::OnDataLoaded() {
         std::thread(Worker, w).detach();
     }
     std::thread(WatchPresent, swapChain).detach();
+    std::thread([] {
+        try {
+            CollectLoadScreenTextures();
+        } catch (const std::exception& error) {
+            SKSE::log::warn("[stream] the loading screens' textures could not be read ({}); only the Exclude list keeps them whole", error.what());
+        } catch (...) {
+            SKSE::log::warn("[stream] the loading screens' textures could not be read; only the Exclude list keeps them whole");
+        }
+    }).detach();
     g_streaming.store(true, std::memory_order_release);
     SKSE::log::info("[stream] loading textures small first: up to {} top mips, sides of at least {}, {} KiB saved at least, {} workers",
                     g_settings.skipMips, g_settings.minEdge, g_settings.minSavedBytes >> 10, g_settings.upgradeWorkers);
