@@ -1923,9 +1923,10 @@ namespace {
         g_settings.testWalkSpeed = static_cast<float>(std::clamp<double>(ini.GetDoubleValue("Streamer", "TestWalkSpeed", 800.0), 50.0, 20000.0));
 #endif
 
-        // loadscreen, load_screen, loadingscreen: loading-screen art (jloadscreens, loreloadscreens, loadscreenart, actors_load_screen, ...)
+        // loadscreen, load_screen, loadingscreen, lg-cardart, lg-avatar, lg-quest, on-load-: loading-screen art (jloadscreens, loreloadscreens,
+        // loadscreenart, actors_load_screen, and The Elder Scrolls Legends screens and their add-ons, which name only the files)
         // loads during the very loading screen that shows it, so loaded small it would stay pixelated for as long as anyone looks at it.
-        g_settings.exclude = SplitPaths(ini.GetValue("Streamer", "Exclude", "interface\\,\\maps\\,mapmarker,\\lod\\,terrain\\,fonts\\,book,\\sky\\,effects\\,cubemaps\\,loadscreen,load_screen,loadingscreen,actors\\character\\"));
+        g_settings.exclude = SplitPaths(ini.GetValue("Streamer", "Exclude", "interface\\,\\maps\\,mapmarker,\\lod\\,terrain\\,fonts\\,book,\\sky\\,effects\\,cubemaps\\,loadscreen,load_screen,loadingscreen,lg-cardart,lg-avatar,lg-quest,on-load-,actors\\character\\"));
         g_settings.armorExclude = SplitPaths(ini.GetValue("Streamer", "ArmorExclude", "armor\\,clothes\\,clothing\\"));
     }
 
