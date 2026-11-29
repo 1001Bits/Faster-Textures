@@ -1,7 +1,7 @@
 #pragma once
 
 // The textures loading screens show. A loading screen's picture loads during the very loading screen that shows it, so
-// loaded small it would stay pixelated for as long as anyone looks at it. Mods name those files as they like, so the
+// its full version is fetched at once rather than after the loading screen ends. Mods name those files as they like, so the
 // paths come from the loading screens themselves: each LSCR record's model, read as a NIF, names its textures.
 // Game-independent for the tests.
 
