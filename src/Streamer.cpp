@@ -516,6 +516,10 @@ namespace {
         Stream* stream = nullptr;  // holds a reference
         ID3D11Texture2D* expectedTexture = nullptr;
         ID3D11ShaderResourceView* expectedView = nullptr;
+        // References of its own to the two above, for as long as it is compared against them: were they freed, a texture
+        // made later could get the same address and pass for this one. Let go when the record ends.
+        ComPtr<ID3D11Texture2D> heldTexture;
+        ComPtr<ID3D11ShaderResourceView> heldView;
         SkyrimSource::Info file;
         std::uint64_t fileBytes = 0;
         std::uint32_t downscalerSkip = 0;  // the largest levels Texture Downscaler leaves out: the full version arrives without them
@@ -696,6 +700,8 @@ namespace {
             Release(a_record->stream);
             a_record->stream = nullptr;
         }
+        a_record->heldTexture.Reset();
+        a_record->heldView.Reset();
         if (g_records.erase(a_record->owner) != 0) g_pending.fetch_sub(1, std::memory_order_relaxed);
     }
 
@@ -753,6 +759,8 @@ namespace {
         AddRef(a_stream);
         record->expectedTexture = reinterpret_cast<ID3D11Texture2D*>(a_texture->rendererTexture->texture);
         record->expectedView = reinterpret_cast<ID3D11ShaderResourceView*>(a_texture->rendererTexture->resourceView);
+        record->heldTexture = record->expectedTexture;
+        record->heldView = record->expectedView;
         record->file = a_file;
         record->fileBytes = a_fileBytes;
         record->downscalerSkip = a_downscalerSkip;
@@ -857,12 +865,16 @@ namespace {
         AddRef(a_stream);
         record->expectedTexture = reinterpret_cast<ID3D11Texture2D*>(a_texture->rendererTexture->texture);
         record->expectedView = reinterpret_cast<ID3D11ShaderResourceView*>(a_texture->rendererTexture->resourceView);
+        record->heldTexture = record->expectedTexture;
+        record->heldView = record->expectedView;
         record->file = a_file;
         record->fileBytes = a_fileBytes;
         record->queued = false;
         std::scoped_lock lock(g_lock);
         if (const auto old = g_handed.find(a_texture); old != g_handed.end()) {
             Release(old->second->stream);
+            old->second->heldTexture.Reset();
+            old->second->heldView.Reset();
             g_handed.erase(old);
         }
         g_handed.emplace(a_texture, std::move(record));
@@ -883,7 +895,11 @@ namespace {
             return current && reinterpret_cast<ID3D11Texture2D*>(current->texture) != a_entry.second->expectedTexture;
         });
         if (taken) {
-            for (auto& [texture, record] : g_handed) Release(record->stream);
+            for (auto& [texture, record] : g_handed) {
+                Release(record->stream);
+                record->heldTexture.Reset();
+                record->heldView.Reset();
+            }
             g_handed.clear();
             g_handedCount.store(0, std::memory_order_release);
             g_sharing.store(Sharing::kConfirmed, std::memory_order_release);
@@ -905,6 +921,55 @@ namespace {
         g_sharing.store(Sharing::kFailed, std::memory_order_release);
         g_wake.notify_one();
     }
+
+#ifdef FASTER_TEXTURES_BENCH
+    // Bench only: what became of grass textures and loose files (a mod manager's mods), the first ones of a session.
+    std::atomic<std::uint32_t> g_grassLines{0}, g_grassSeen{0}, g_looseSeen{0};
+
+    void LogGrassTexture(const RE::NiSourceTexture* a_texture, const Stream* a_real, Source a_source, bool a_small, std::atomic<std::uint64_t> Totals::* a_why) {
+        RE::BSFixedString streamName;
+        a_real->DoGetName(streamName);
+        std::string name = streamName.c_str() && *streamName.c_str() ? streamName.c_str() : a_texture->name.c_str() ? a_texture->name.c_str() : "";
+        for (auto& c : name) c = c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+        const bool grass = name.find("grass") != std::string::npos;
+        if (!grass && a_source != kLoose) return;
+        (grass ? g_grassSeen : g_looseSeen).fetch_add(1, std::memory_order_relaxed);
+        if (g_grassLines.fetch_add(1, std::memory_order_relaxed) >= 80) return;
+        static constexpr std::array<const char*, kSourceCount> kSources{"loose", "stored", "compressed", "another mod's"};
+        const char* what = a_small ? "small" : a_why == &Totals::excluded ? "whole: excluded" : a_why == &Totals::unnamed ? "whole: unnamed" : a_why == &Totals::foreign ? "whole: another mod's"
+                         : a_why == &Totals::noPlan ? "whole: nothing to gain" : a_why == &Totals::wholeFrame ? "whole: whole frame" : a_why == &Totals::notFound ? "whole: not located"
+                         : a_why == &Totals::failed ? "whole: failed" : "whole";
+        auto* made = a_texture->rendererTexture ? reinterpret_cast<ID3D11Texture2D*>(a_texture->rendererTexture->texture) : nullptr;
+        D3D11_TEXTURE2D_DESC desc{};
+        if (made) made->GetDesc(&desc);
+        SKSE::log::info("[bench] texture {} ({}, {}): {}x{} format {} mips {}{}", name.empty() ? "without a name" : name, kSources[a_source], what, desc.Width, desc.Height,
+                        static_cast<std::uint32_t>(desc.Format), desc.MipLevels, g_loading.load(std::memory_order_relaxed) ? ", on a loading screen" : "");
+    }
+
+    // Bench only: the grass the load order uses. Which mod's meshes it points at shows whether a grass mod is active.
+    void LogGrassForms() {
+        auto* handler = RE::TESDataHandler::GetSingleton(false);
+        if (!handler) return;
+        std::vector<std::string> models;
+        for (auto* grass : handler->GetFormArray<RE::TESGrass>()) {
+            if (!grass) continue;
+            const char* model = static_cast<const RE::TESModel*>(grass)->GetModel();
+            models.emplace_back(model && *model ? model : "(none)");
+        }
+        std::sort(models.begin(), models.end());
+        const auto distinct = static_cast<std::size_t>(std::unique(models.begin(), models.end()) - models.begin());
+        std::string sample;
+        for (std::size_t i = 0; i < distinct && i < 24; ++i) sample += (i ? ", " : "") + models[i];
+        SKSE::log::info("[bench] grass: {} forms, {} distinct models: {}", handler->GetFormArray<RE::TESGrass>().size(), distinct, sample);
+        if (REL::Module::IsVR()) return;
+        // The plugins the game loaded, full and light: what the load order really was, whatever any list said.
+        const auto& collection = REL::RelocateMember<const RE::TESFileCollection>(handler, 0xD70, 0);
+        std::string full, light;
+        for (const auto* file : collection.files) full += (full.empty() ? "" : ", ") + std::string(file ? file->GetFilename() : "?");
+        for (const auto* file : collection.smallFiles) light += (light.empty() ? "" : ", ") + std::string(file ? file->GetFilename() : "?");
+        SKSE::log::info("[bench] plugins loaded: {} full ({}), {} light ({})", collection.files.size(), full, collection.smallFiles.size(), light);
+    }
+#endif
 
     // ── Creating textures ────────────────────────────────────────────────────
 
@@ -972,6 +1037,9 @@ namespace {
             loadedSmall = false;
             original(a_manager, a_texture);
         }
+#ifdef FASTER_TEXTURES_BENCH
+        LogGrassTexture(a_texture, real, source, loadedSmall, why);
+#endif
 
         const auto elapsed = static_cast<std::uint64_t>(Qpc() - started);
         const auto readTicks = standIn.ReadTicks() + smallTicks;
@@ -1074,6 +1142,8 @@ namespace {
             if (g_handedWatch.erase(a_texture) != 0) g_handedWatchCount.store(static_cast<std::uint32_t>(g_handedWatch.size()), std::memory_order_release);
             if (const auto it = g_handed.find(a_texture); it != g_handed.end()) {
                 Release(it->second->stream);
+                it->second->heldTexture.Reset();
+                it->second->heldView.Reset();
                 g_handed.erase(it);
                 g_handedCount.store(static_cast<std::uint32_t>(g_handed.size()), std::memory_order_release);
             }
@@ -1820,6 +1890,7 @@ namespace {
                 SKSE::log::info("[load]   on {} threads, {} full textures still to come, {} arrived while it was up", g_threadsThisScreen.load(std::memory_order_relaxed),
                                 g_pending.load(std::memory_order_relaxed), g_swapsOnScreen.load(std::memory_order_relaxed));
 #ifdef FASTER_TEXTURES_BENCH
+                SKSE::log::info("[bench] so far: grass textures created {}, loose files {}", g_grassSeen.load(), g_looseSeen.load());
                 LoadProfiler::OnScreenEnd(loadSeconds);
                 LoadQueueProbe::Log("load");
                 if (g_settings.testWalkSeconds != 0) {
@@ -2346,6 +2417,9 @@ void Streamer::OnDataLoaded() {
     std::thread(WatchPresent, swapChain).detach();
     std::thread([] {
         try {
+#ifdef FASTER_TEXTURES_BENCH
+            LogGrassForms();
+#endif
             CollectLoadScreenTextures();
         } catch (const std::exception& error) {
             SKSE::log::warn("[stream] the loading screens' textures could not be read ({}); what they show sharpens once the loading screen ends", error.what());
