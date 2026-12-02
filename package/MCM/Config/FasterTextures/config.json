@@ -47,7 +47,7 @@
       "id": "sCacheFolder:Streamer",
       "text": "Custom folder",
       "type": "input",
-      "help": "The full path to use when Cache location is Custom folder, for example D:\\SkyrimCache. Applies after you restart the game.",
+      "help": "The full path to use when Cache location is Custom folder, for example D:\\SkyrimCache or %MO2%\\mods\\FasterTextures Cache. %MO2% is Mod Organizer 2's base folder, %VORTEX% Vortex's staging folder, and environment variables such as %LOCALAPPDATA% work too. Applies after you restart the game.",
       "valueOptions": {
         "sourceType": "ModSettingString"
       }

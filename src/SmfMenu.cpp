@@ -76,7 +76,8 @@ namespace SmfMenu {
             api.InputText("Folder##ftcachefolder", g_folder, sizeof(g_folder), 0, nullptr, nullptr);
             const bool typed = api.IsItemDeactivatedAfterEdit();
             api.EndDisabled();
-            Tooltip("A full path, for example D:\\FasterTextures Cache. Saved when you leave the field.");
+            Tooltip("A full path, for example D:\\FasterTextures Cache or %MO2%\\mods\\FasterTextures Cache. %MO2% is Mod Organizer 2's base folder, %VORTEX% Vortex's staging folder, "
+                    "and environment variables such as %LOCALAPPDATA% work too. Saved when you leave the field.");
             if (changed || typed) {
                 g_cache.location = location;
                 g_cache.folder = g_folder;

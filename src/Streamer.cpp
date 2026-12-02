@@ -5,9 +5,12 @@
 #include "GpuCompletion.h"
 #include "HookPublication.h"
 #include "LoadScreenTextures.h"
+#include "ModManagerFolders.h"
 #ifdef FASTER_TEXTURES_BENCH
 #include "LoadProfiler.h"
 #include "LoadQueueProbe.h"
+
+#include <fstream>
 #endif
 #include "MipTail.h"
 #include "StreamLiveness.h"
@@ -47,6 +50,8 @@ namespace {
         bool profileQueue = false;
         std::uint32_t testWalkSeconds = 0;
         float testWalkSpeed = 800.0f;
+        bool testGrassShots = false;
+        std::string testShotDir;
 #endif
         std::vector<std::string> exclude;
         std::vector<std::string> armorExclude;  // whole beside a mod that copies these textures as they load
@@ -254,13 +259,17 @@ namespace {
     // The textures the load order's loading screens show, once read at data load (CollectLoadScreenTextures). Never freed.
     std::atomic<const LoadScreenTextures::Set*> g_loadScreenTextures{nullptr};
 
+    // Every race's face tint masks (lips, cheeks, eye shadow, paint, dirt), once read at data load (CollectTintMasks). The
+    // game copies them into a character's face tint as it builds the face, and the copy keeps what it was made from: a
+    // small mask would leave that face pixelated until it is built again. They load whole. Never freed.
+    std::atomic<const LoadScreenTextures::Set*> g_tintMasks{nullptr};
+
     // Which lists a path is on, as bits.
     std::uint8_t PathBits(std::string_view a_lowerPath) {
         std::uint8_t bits = 0;
-        if (const auto* shown = g_loadScreenTextures.load(std::memory_order_acquire)) {
-            const auto path = a_lowerPath.starts_with("data\\") ? a_lowerPath.substr(5) : a_lowerPath;
-            if (shown->contains(path)) bits |= kLoadScreenBit;
-        }
+        const auto path = a_lowerPath.starts_with("data\\") ? a_lowerPath.substr(5) : a_lowerPath;
+        if (const auto* shown = g_loadScreenTextures.load(std::memory_order_acquire); shown && shown->contains(path)) bits |= kLoadScreenBit;
+        if (const auto* tints = g_tintMasks.load(std::memory_order_acquire); tints && tints->contains(path)) bits |= kExcludedBit;
         for (const auto& part : g_settings.exclude)
             if (a_lowerPath.find(part) != std::string_view::npos) {
                 bits |= kExcludedBit;
@@ -1474,6 +1483,97 @@ namespace {
         else forget(state->GetRuntimeData());
     }
 
+#ifdef FASTER_TEXTURES_BENCH
+    // Bench only, with [Streamer] TestGrassShots: full versions wait until the first shots are taken, and the frame about to
+    // be shown is saved when one is wanted.
+    std::atomic<bool> g_holdSwaps{false}, g_shotWanted{false};
+    std::mutex g_shotLock;
+    std::condition_variable g_shotDone;
+    std::filesystem::path g_shotPath;  // under g_shotLock: where the next frame goes, cleared once it is saved
+
+    bool SwapsHeld() { return g_holdSwaps.load(std::memory_order_relaxed); }
+
+    // A 24-bit BMP, top row first, of an 8-bit or 10-bit back buffer.
+    bool SaveFrame(IDXGISwapChain* a_swapChain, const std::filesystem::path& a_path) {
+        ComPtr<ID3D11Texture2D> back;
+        ComPtr<ID3D11Device> device;
+        auto* context = Context();
+        if (!context || FAILED(a_swapChain->GetBuffer(0, IID_PPV_ARGS(&back))) || FAILED(a_swapChain->GetDevice(IID_PPV_ARGS(&device)))) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        back->GetDesc(&desc);
+        const auto format = desc.Format;
+        const bool rgba = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        const bool tenBit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        if ((!rgba && !bgra && !tenBit) || desc.SampleDesc.Count != 1) {
+            SKSE::log::warn("[grass] the back buffer's format {} with {} samples is not one this saves", static_cast<std::uint32_t>(format), desc.SampleDesc.Count);
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC copyDesc = desc;
+        copyDesc.MipLevels = 1;
+        copyDesc.ArraySize = 1;
+        copyDesc.Usage = D3D11_USAGE_STAGING;
+        copyDesc.BindFlags = 0;
+        copyDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        copyDesc.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> copy;
+        if (FAILED(device->CreateTexture2D(&copyDesc, nullptr, &copy))) return false;
+        context->CopyResource(copy.Get(), back.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+        const std::uint32_t width = desc.Width, height = desc.Height, rowBytes = (width * 3 + 3) & ~3u;
+        std::vector<std::uint8_t> file(54 + static_cast<std::size_t>(rowBytes) * height);
+        const auto put = [&](std::size_t a_at, std::uint32_t a_value, int a_bytes) {
+            for (int i = 0; i < a_bytes; ++i) file[a_at + i] = static_cast<std::uint8_t>(a_value >> (8 * i));
+        };
+        file[0] = 'B';
+        file[1] = 'M';
+        put(2, static_cast<std::uint32_t>(file.size()), 4);
+        put(10, 54, 4);
+        put(14, 40, 4);
+        put(18, width, 4);
+        put(22, static_cast<std::uint32_t>(-static_cast<std::int32_t>(height)), 4);
+        put(26, 1, 2);
+        put(28, 24, 2);
+        put(34, rowBytes * height, 4);
+        for (std::uint32_t y = 0; y < height; ++y) {
+            const auto* row = reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch);
+            auto* out = file.data() + 54 + static_cast<std::size_t>(y) * rowBytes;
+            for (std::uint32_t x = 0; x < width; ++x, out += 3) {
+                const auto pixel = row[x];
+                std::uint32_t r, g, b;
+                if (tenBit) {
+                    r = (pixel & 0x3FF) >> 2, g = ((pixel >> 10) & 0x3FF) >> 2, b = ((pixel >> 20) & 0x3FF) >> 2;
+                } else {
+                    r = pixel & 0xFF, g = (pixel >> 8) & 0xFF, b = (pixel >> 16) & 0xFF;
+                    if (bgra) std::swap(r, b);
+                }
+                out[0] = static_cast<std::uint8_t>(b);
+                out[1] = static_cast<std::uint8_t>(g);
+                out[2] = static_cast<std::uint8_t>(r);
+            }
+        }
+        context->Unmap(copy.Get(), 0);
+        std::ofstream stream(a_path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        return stream.good();
+    }
+
+    void TakeWantedShot(IDXGISwapChain* a_swapChain) {
+        if (!g_shotWanted.load(std::memory_order_acquire)) return;
+        {
+            std::scoped_lock lock(g_shotLock);
+            if (g_shotPath.empty()) return;
+            if (!SaveFrame(a_swapChain, g_shotPath)) SKSE::log::warn("[grass] {} could not be saved", Utf8(g_shotPath));
+            g_shotPath.clear();
+            g_shotWanted.store(false, std::memory_order_release);
+        }
+        g_shotDone.notify_all();
+    }
+#else
+    constexpr bool SwapsHeld() { return false; }
+#endif
+
     void SwapIn(Ready& a_ready) {
         const auto& record = a_ready.record;
         std::scoped_lock lock(g_lock);
@@ -1541,7 +1641,7 @@ namespace {
         std::deque<Ready> ready;
         {
             std::scoped_lock lock(g_lock);
-            for (std::size_t i = 0; i < kSwapsPerPresent && !g_ready.empty(); ++i) {
+            for (std::size_t i = 0; i < kSwapsPerPresent && !g_ready.empty() && !SwapsHeld(); ++i) {
                 ready.push_back(std::move(g_ready.front()));
                 g_ready.pop_front();
             }
@@ -1590,6 +1690,7 @@ namespace {
             const auto from = g_framesFrom.load(std::memory_order_relaxed);
             StampGpuFrame(from != 0 ? presented - from : -1);
         }
+        TakeWantedShot(a_swapChain);
 #endif
         const auto presentCall = Qpc();
         g_lastHookTicks.store(presentCall - presented, std::memory_order_relaxed);
@@ -1780,6 +1881,75 @@ namespace {
         LoadQueueProbe::Log("walk");
         BeginScreen();
     }
+
+    // ── Grass shots ──────────────────────────────────────────────────────────
+    //
+    // For the bench, with [Streamer] TestGrassShots: after the first load the camera looks down at the ground in four
+    // directions and each view is saved, first with every full version still held back (what loaded small), then once
+    // they are all in. Grass that loads broken, or never sharpens, shows in the pairs.
+
+    bool Shoot(const std::string& a_name) {
+        std::unique_lock lock(g_shotLock);
+        g_shotPath = std::filesystem::path(g_settings.testShotDir) / (a_name + ".bmp");
+        g_shotWanted.store(true, std::memory_order_release);
+        if (g_shotDone.wait_for(lock, std::chrono::seconds(5), [] { return g_shotPath.empty(); })) return true;
+        g_shotPath.clear();
+        g_shotWanted.store(false, std::memory_order_release);
+        SKSE::log::warn("[grass] no frame came for {}", a_name);
+        return false;
+    }
+
+    void GrassShotsThread() {
+        std::this_thread::sleep_for(std::chrono::seconds(4));  // the place settles
+        auto* player = Player();
+        auto* tasks = SKSE::GetTaskInterface();
+        std::error_code made;
+        std::filesystem::create_directories(g_settings.testShotDir, made);
+        if (!player || !tasks) {
+            g_holdSwaps.store(false, std::memory_order_relaxed);
+            return;
+        }
+        const auto at = player->GetPosition();
+        const float facing = player->data.angle.z;
+        const auto waiting = [] {
+            std::scoped_lock lock(g_lock);
+            return g_ready.size();
+        };
+        SKSE::log::info("[grass] at {:.0f}, {:.0f}, {:.0f} facing {:.0f} degrees; {} full textures held back, {} textures still wait for theirs", at.x, at.y, at.z, facing * 57.29578f, waiting(),
+                        g_pending.load(std::memory_order_relaxed));
+        struct View {
+            int degrees;
+            float pitch;  // downward, in radians
+            const char* name;
+        };
+        static constexpr View kViews[]{{0, 0.35f, "low"}, {0, 0.75f, "steep"}, {90, 0.35f, "low"}, {90, 0.75f, "steep"},
+                                       {180, 0.35f, "low"}, {180, 0.75f, "steep"}, {270, 0.35f, "low"}, {270, 0.75f, "steep"}};
+        const auto round = [&](const char* a_when) {
+            std::size_t saved = 0;
+            for (const auto& view : kViews) {
+                const float yaw = std::fmod(facing + static_cast<float>(view.degrees) * 0.017453293f, 6.2831853f);
+                tasks->AddTask([yaw, pitch = view.pitch] {
+                    if (auto* mover = Player()) {
+                        mover->data.angle.x = pitch;
+                        mover->data.angle.z = yaw;
+                    }
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                saved += Shoot(std::format("{}-{:03}-{}", a_when, view.degrees, view.name)) ? 1 : 0;
+            }
+            SKSE::log::info("[grass] {}: {} of {} views saved", a_when, saved, std::size(kViews));
+        };
+        round("1-small");
+        const auto held = waiting();
+        const auto released = Qpc();
+        g_holdSwaps.store(false, std::memory_order_relaxed);
+        while (QpcSeconds(Qpc() - released) < 30.0 && (waiting() != 0 || g_pending.load(std::memory_order_relaxed) != 0)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        SKSE::log::info("[grass] {} full textures were held back; {:.1f} s after letting them go, {} wait to swap in and {} textures still wait for theirs", held, QpcSeconds(Qpc() - released), waiting(),
+                        g_pending.load(std::memory_order_relaxed));
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        round("2-full");
+        SKSE::log::info("[grass] done");
+    }
 #endif
 
     // ── The player's choices from the in-game menus ──────────────────────────
@@ -1896,6 +2066,10 @@ namespace {
                 if (g_settings.testWalkSeconds != 0) {
                     static std::once_flag walking;
                     std::call_once(walking, [] { std::thread(WalkThread).detach(); });
+                }
+                if (g_settings.testGrassShots) {
+                    static std::once_flag shooting;
+                    std::call_once(shooting, [] { std::thread(GrassShotsThread).detach(); });
                 }
 #endif
                 g_restoreStarted.store(now, std::memory_order_release);
@@ -2026,12 +2200,17 @@ namespace {
         g_settings.profileQueue = ini.GetBoolValue("Streamer", "ProfileQueue", false);
         g_settings.testWalkSeconds = static_cast<std::uint32_t>(std::clamp<long>(ini.GetLongValue("Streamer", "TestWalkSeconds", 0), 0, 3600));
         g_settings.testWalkSpeed = static_cast<float>(std::clamp<double>(ini.GetDoubleValue("Streamer", "TestWalkSpeed", 800.0), 50.0, 20000.0));
+        g_settings.testShotDir = ini.GetValue("Streamer", "TestShotDir", "");
+        g_settings.testGrassShots = ini.GetBoolValue("Streamer", "TestGrassShots", false) && !g_settings.testShotDir.empty();
+        g_holdSwaps.store(g_settings.testGrassShots, std::memory_order_relaxed);
 #endif
 
         // loadscreen, load_screen, loadingscreen, lg-cardart, lg-avatar, lg-quest, on-load-: loading-screen art (jloadscreens, loreloadscreens,
         // loadscreenart, actors_load_screen, and The Elder Scrolls Legends screens and their add-ons, which name only the files)
         // loads during the very loading screen that shows it and nowhere else: whole, it is one read and sharp from the first frame.
-        g_settings.exclude = SplitPaths(ini.GetValue("Streamer", "Exclude", "interface\\,\\maps\\,mapmarker,\\lod\\,terrain\\,fonts\\,book,\\sky\\,effects\\,cubemaps\\,loadscreen,load_screen,loadingscreen,lg-cardart,lg-avatar,lg-quest,on-load-,actors\\character\\"));
+        // \grass\, plants\: players with several grass and flora mods saw broken or purple grass and shrubs until these loaded
+        // whole, which the bench could not reproduce.
+        g_settings.exclude = SplitPaths(ini.GetValue("Streamer", "Exclude", "interface\\,\\maps\\,mapmarker,\\lod\\,terrain\\,fonts\\,book,\\sky\\,effects\\,cubemaps\\,loadscreen,load_screen,loadingscreen,lg-cardart,lg-avatar,lg-quest,on-load-,\\grass\\,plants\\,actors\\character\\"));
         g_settings.armorExclude = SplitPaths(ini.GetValue("Streamer", "ArmorExclude", "armor\\,clothes\\,clothing\\"));
     }
 
@@ -2065,7 +2244,19 @@ namespace {
         }
 
         std::vector<std::filesystem::path> folders;
-        if (!g_settings.cacheFolder.empty()) folders.emplace_back(std::filesystem::u8path(g_settings.cacheFolder));
+        // The folder chosen, with its %MO2%, %VORTEX% and environment variables filled in and any quotes around it dropped.
+        // One that cannot be filled in leaves the folder out: the cache then goes where it would without one.
+        if (std::string_view chosen = g_settings.cacheFolder; !chosen.empty()) {
+            while (!chosen.empty() && (chosen.front() == ' ' || chosen.front() == '\t')) chosen.remove_prefix(1);
+            while (!chosen.empty() && (chosen.back() == ' ' || chosen.back() == '\t')) chosen.remove_suffix(1);
+            if (chosen.size() >= 2 && chosen.front() == '"' && chosen.back() == '"') chosen = chosen.substr(1, chosen.size() - 2);
+            const auto expanded = ModManagerFolders::ExpandHere(ModManagerFolders::Wide(chosen), a_gameFolder, a_gameFolder / "Data");
+            for (const auto& line : expanded.how) SKSE::log::info("[stream] cache folder: {}", line);
+            if (!expanded.problem.empty())
+                SKSE::log::warn("[stream] the cache folder {} cannot be used ({}); the cache goes beside the game, or to local app data", g_settings.cacheFolder, expanded.problem);
+            else if (!expanded.text.empty())
+                folders.emplace_back(expanded.text);
+        }
         folders.push_back(a_gameFolder / "FasterTextures Cache");
         wchar_t local[MAX_PATH]{};
         if (const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH); length != 0 && length < MAX_PATH) folders.push_back(std::filesystem::path(local) / "FasterTextures" / "Cache");
@@ -2216,6 +2407,40 @@ namespace {
         if (!fillItems.empty()) FillCache(*published, std::move(fillItems));
     }
 
+    // Gives the archive entries of a set's paths a bit in the path table, which is built at start-up and most likely before
+    // the set. Returns how many entries got it. Entries are matched by offset and size: another archive's entry at the
+    // same offset and size gets the bit too, which only means it loads whole, or comes first on a loading screen.
+    std::size_t MarkInArchives(const LoadScreenTextures::Set& a_set, std::uint8_t a_bit) {
+        if (a_set.empty()) return 0;
+        const std::vector<ArchiveTail::PathEntry>* table = nullptr;
+        for (int i = 0; i < 1200 && !(table = g_excludedPaths.load(std::memory_order_acquire)); ++i) std::this_thread::sleep_for(100ms);
+        if (!table) return 0;
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const auto data = std::filesystem::path(exe).parent_path() / "Data";
+        auto& entries = *const_cast<std::vector<ArchiveTail::PathEntry>*>(table);  // made non-const by BuildIndex; only bits change
+        std::size_t marked = 0;
+        std::error_code error;
+        for (const auto& file : std::filesystem::directory_iterator(data, error)) {
+            auto extension = file.path().extension().wstring();
+            for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
+            if (extension != L".bsa") continue;
+            std::vector<ArchiveTail::PathEntry> hits;
+            const auto match = [&](std::string_view a_path) -> std::uint8_t { return a_set.contains(a_path) ? 1 : 0; };
+            if (!ArchiveTail::AddArchivePaths(file.path(), match, hits)) continue;
+            for (const auto& hit : hits) {
+                if (hit.match == 0) continue;
+                auto it = std::lower_bound(entries.begin(), entries.end(), hit.offset, [](const auto& a_entry, std::uint32_t a_offset) { return a_entry.offset < a_offset; });
+                for (; it != entries.end() && it->offset == hit.offset; ++it) {
+                    if (it->size != hit.size) continue;
+                    std::atomic_ref<std::uint8_t>(it->match).fetch_or(a_bit, std::memory_order_relaxed);
+                    ++marked;
+                }
+            }
+        }
+        return marked;
+    }
+
     // ── Loading screens ──────────────────────────────────────────────────────
     //
     // Reads every loading screen's model and marks the textures it names, wherever the mod keeps them: they load small like
@@ -2263,38 +2488,38 @@ namespace {
         g_loadScreenTextures.store(shown, std::memory_order_release);
         SKSE::log::info("[stream] loading screens: {} in the load order, {} models read, {} textures they show come first while one is up, in {:.0f} ms", screens, read, shown->size(),
                         1000.0 * QpcSeconds(Qpc() - started));
-        if (shown->empty()) return;
+        if (const auto marked = MarkInArchives(*shown, kLoadScreenBit); marked != 0) SKSE::log::info("[stream] loading screens: {} of their textures are in archives", marked);
+    }
 
-        // The archive path table: built at start-up, most likely before this set.
-        const std::vector<ArchiveTail::PathEntry>* table = nullptr;
-        for (int i = 0; i < 1200 && !(table = g_excludedPaths.load(std::memory_order_acquire)); ++i) std::this_thread::sleep_for(100ms);
-        if (!table) return;
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        const auto data = std::filesystem::path(exe).parent_path() / "Data";
-        auto& entries = *const_cast<std::vector<ArchiveTail::PathEntry>*>(table);  // made non-const by BuildIndex; only bits change
-        std::size_t marked = 0;
-        std::error_code error;
-        for (const auto& file : std::filesystem::directory_iterator(data, error)) {
-            auto extension = file.path().extension().wstring();
-            for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
-            if (extension != L".bsa") continue;
-            std::vector<ArchiveTail::PathEntry> hits;
-            const auto match = [&](std::string_view a_path) -> std::uint8_t { return shown->contains(a_path) ? 1 : 0; };
-            if (!ArchiveTail::AddArchivePaths(file.path(), match, hits)) continue;
-            for (const auto& hit : hits) {
-                if (hit.match == 0) continue;
-                // Entries are sorted by offset; another archive's entry at the same offset and size gets the bit too, which
-                // only means it comes first on a loading screen.
-                auto it = std::lower_bound(entries.begin(), entries.end(), hit.offset, [](const auto& a_entry, std::uint32_t a_offset) { return a_entry.offset < a_offset; });
-                for (; it != entries.end() && it->offset == hit.offset; ++it) {
-                    if (it->size != hit.size) continue;
-                    std::atomic_ref<std::uint8_t>(it->match).fetch_or(kLoadScreenBit, std::memory_order_relaxed);
-                    ++marked;
+    // ── Face tints ───────────────────────────────────────────────────────────
+    //
+    // Reads every race's tint masks, for both sexes, from the load order: whatever folder a race mod keeps them in, they
+    // load whole (PathBits), and so do their archive entries. Once, after data load, before any face is built.
+    void CollectTintMasks() {
+        const auto started = Qpc();
+        auto* handler = RE::TESDataHandler::GetSingleton(false);
+        if (!handler) return;
+        auto* masks = new LoadScreenTextures::Set;  // never freed: read without a lock for the rest of the game
+        std::size_t races = 0;
+        for (auto* race : handler->GetFormArray<RE::TESRace>()) {
+            if (!race) continue;
+            bool named = false;
+            for (const auto* face : race->faceRelatedData) {
+                if (!face || !face->tintMasks) continue;
+                for (const auto* tint : *face->tintMasks) {
+                    const char* path = tint ? tint->texture.file.textureName.c_str() : nullptr;
+                    if (!path || !*path) continue;
+                    if (auto normalized = LoadScreenTextures::Normalize(path); !normalized.empty()) {
+                        masks->insert(std::move(normalized));
+                        named = true;
+                    }
                 }
             }
+            races += named ? 1 : 0;
         }
-        if (marked != 0) SKSE::log::info("[stream] loading screens: {} of their textures are in archives", marked);
+        g_tintMasks.store(masks, std::memory_order_release);
+        SKSE::log::info("[stream] face tints: {} races name {} tint masks, which load whole, in {:.0f} ms", races, masks->size(), 1000.0 * QpcSeconds(Qpc() - started));
+        if (const auto marked = MarkInArchives(*masks, kExcludedBit); marked != 0) SKSE::log::info("[stream] face tints: {} of their masks are in archives", marked);
     }
 }
 
@@ -2416,6 +2641,11 @@ void Streamer::OnDataLoaded() {
     }
     std::thread(WatchPresent, swapChain).detach();
     std::thread([] {
+        try {
+            CollectTintMasks();  // first: a save can be loaded, and its faces built, at any moment from here
+        } catch (...) {
+            SKSE::log::warn("[stream] the races' tint masks could not be read; a face built before its masks sharpen can look pixelated until it is built again");
+        }
         try {
 #ifdef FASTER_TEXTURES_BENCH
             LogGrassForms();
