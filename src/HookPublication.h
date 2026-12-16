@@ -23,9 +23,11 @@ namespace SkyrimHooks {
         const DWORD writable = (page.Protect & kExecutable) != 0 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
         DWORD protection{};
         if (!VirtualProtect(entry, sizeof(void*), writable, &protection)) return false;
+        const auto had = original.load(std::memory_order_relaxed);
         original.store(reinterpret_cast<Function>(previous), std::memory_order_release);
         const auto replaced = InterlockedCompareExchangePointer(
             reinterpret_cast<void* volatile*>(entry), reinterpret_cast<void*>(hook), previous);
+        if (replaced != previous) original.store(had, std::memory_order_release);
         DWORD unused{};
         VirtualProtect(entry, sizeof(void*), protection, &unused);
         return replaced == previous;

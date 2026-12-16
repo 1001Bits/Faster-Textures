@@ -52,11 +52,18 @@ namespace SmfMenu {
 
         void Tooltip(const char* a_help) { CallV(api.SetItemTooltipV, "%s", a_help); }
 
-        // The cache location as the page shows it: read when the page is added, then changed only here.
+        // The cache location as the page shows it: read when the page is added, and refreshed if MCM changes it.
         Streamer::CacheChoice g_cache;
+        std::uint32_t g_cacheRevision = 0;
         char g_folder[512]{};
         std::string g_status;  // refreshed every few seconds from Streamer::Status, which only reads atomics
         std::uint32_t g_statusAge = 0;
+
+        void SyncCacheBuffer() {
+            const auto size = std::min(g_cache.folder.size(), sizeof(g_folder) - 1);
+            std::memcpy(g_folder, g_cache.folder.data(), size);
+            g_folder[size] = '\0';
+        }
 
         void Toggle(bool a_loadingScreens, const char* a_label, const char* a_help) {
             bool on = Streamer::SmallFirst(a_loadingScreens);
@@ -73,15 +80,16 @@ namespace SmfMenu {
             changed |= api.RadioButton("Folder of your choice##ftcache", &location, 2);
             Tooltip("The folder typed below. Pick one on a disk with room: the cache takes about a seventh of the size of the archives it covers.");
             api.BeginDisabled(location != 2);
-            api.InputText("Folder##ftcachefolder", g_folder, sizeof(g_folder), 0, nullptr, nullptr);
+            const bool edited = api.InputText("Folder##ftcachefolder", g_folder, sizeof(g_folder), 0, nullptr, nullptr);
             const bool typed = api.IsItemDeactivatedAfterEdit();
             api.EndDisabled();
             Tooltip("A full path, for example D:\\FasterTextures Cache or %MO2%\\mods\\FasterTextures Cache. %MO2% is Mod Organizer 2's base folder, %VORTEX% Vortex's staging folder, "
-                    "and environment variables such as %LOCALAPPDATA% work too. Saved when you leave the field.");
-            if (changed || typed) {
+                    "and environment variables such as %LOCALAPPDATA% work too. Saved automatically as you edit.");
+            if (changed || edited || typed) {
                 g_cache.location = location;
                 g_cache.folder = g_folder;
                 Streamer::SetCacheChoice(g_cache);
+                g_cacheRevision = Streamer::CacheChoiceRevision();
             }
             CallV(api.TextDisabledV, "%s", "The cache location applies after you restart the game.");
         }
@@ -106,6 +114,11 @@ namespace SmfMenu {
                        "Textures that load while you play come in small first, so the game's loading thread gets through its work sooner: less "
                        "stutter from large textures, and new objects can look soft for a moment. Off: they load at full size, as usual. Applies at once.");
                 api.SeparatorText("Small mips cache");
+                if (const auto rev = Streamer::CacheChoiceRevision(); rev != g_cacheRevision) {
+                    g_cacheRevision = rev;
+                    g_cache = Streamer::SavedCacheChoice();
+                    SyncCacheBuffer();
+                }
                 CacheLocation();
                 api.SeparatorText("Status");
                 if (g_statusAge++ % 120 == 0) g_status = Streamer::Status();
@@ -137,9 +150,8 @@ namespace SmfMenu {
             if (!complete) return;
             api = found;
             g_cache = Streamer::SavedCacheChoice();
-            const auto size = std::min(g_cache.folder.size(), sizeof(g_folder) - 1);
-            std::memcpy(g_folder, g_cache.folder.data(), size);
-            g_folder[size] = '\0';
+            g_cacheRevision = Streamer::CacheChoiceRevision();
+            SyncCacheBuffer();
             // Once, at kPostLoad: nothing renders yet. The framework splits the path at '/' into section and page.
             api.AddSectionItem("Faster Textures/Settings", RenderSettings);
             SKSE::log::info("[menu] Faster Textures page added to SKSE Menu Framework's menu");

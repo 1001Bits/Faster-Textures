@@ -47,6 +47,7 @@ namespace Streamer {
         std::string folder;
     };
     CacheChoice SavedCacheChoice();              // reads the files: not on the render thread
+    std::uint32_t CacheChoiceRevision();         // increments when MCM/disk changes cache choice
     void SetCacheChoice(const CacheChoice& a_choice);  // saved in the background, applies after a restart
 
     std::string Status();  // what runs this session, in a line or two

@@ -333,6 +333,12 @@ namespace {
             Require(bad == 0, "no thread read wrong bytes");
             Require(store.Current().entries == 300 && store.Current().bytes == 300 * tail.size(), "each key stored once");
             store.Close();
+            // Reopen after batched writes to verify every record in tails.idx persisted cleanly.
+            TailCache::Store reopened;
+            Require(reopened.Open(folder6, 1u << 30, live), "reopens after batched threaded writes");
+            Require(reopened.Current().entries == 300 && reopened.Current().bytes == 300 * tail.size(), "all 300 batched entries survived reload");
+            Require(Matches(reopened, {1, 1}, WhatFor(tail), tail) && Matches(reopened, {1, 300}, WhatFor(tail), tail), "first and last batched entries read back");
+            reopened.Close();
             std::filesystem::remove_all(folder6);
         }
 

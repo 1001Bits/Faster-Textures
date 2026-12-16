@@ -24,10 +24,19 @@ namespace LoadScreenTextures {
     inline std::string Normalize(std::string_view a_path) {
         std::string path;
         path.reserve(a_path.size() + 9);
-        for (const char c : a_path) path.push_back(c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c);
-        while (!path.empty() && (path.front() == ' ' || path.front() == '\\')) path.erase(0, 1);
-        if (path.starts_with(".\\")) path.erase(0, 2);
+        for (const char c : a_path) {
+            const char folded = c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+            if (folded == '\\' && !path.empty() && path.back() == '\\') continue;
+            path.push_back(folded);
+        }
+        while (!path.empty() && (path.back() == ' ' || path.back() == '\t')) path.pop_back();
+        for (;;) {
+            if (!path.empty() && (path.front() == ' ' || path.front() == '\t' || path.front() == '\\')) path.erase(0, 1);
+            else if (path.starts_with(".\\")) path.erase(0, 2);
+            else break;
+        }
         if (path.starts_with("data\\")) path.erase(0, 5);
+        while (!path.empty() && path.front() == '\\') path.erase(0, 1);
         if (!path.ends_with(".dds") || path.size() <= 4) return {};
         if (!path.starts_with("textures\\")) path.insert(0, "textures\\");
         return path;

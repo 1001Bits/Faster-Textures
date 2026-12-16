@@ -104,9 +104,15 @@ namespace ModManagerFolders {
         }
 
         inline std::string ReadAll(const fs::path& a_file) {
-            std::ifstream in(a_file, std::ios::binary);
+            std::ifstream in(a_file, std::ios::binary | std::ios::ate);
             if (!in) return {};
-            return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            const auto size = in.tellg();
+            if (size <= 0 || size > (256ll << 20)) return {};
+            std::string out(static_cast<std::size_t>(size), '\0');
+            in.seekg(0);
+            in.read(out.data(), size);
+            out.resize(static_cast<std::size_t>(in.gcount()));
+            return out;
         }
     }
 
@@ -141,15 +147,27 @@ namespace ModManagerFolders {
                 case 'b': value += '\b'; break;
                 case 'f': value += '\f'; break;
                 case 'u': {
+                    const auto hex4 = [&](std::size_t a_at, std::uint32_t& a_out) {
+                        if (a_at + 4 > a_json.size()) return false;
+                        std::uint32_t code = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const int h = detail::Hex(static_cast<wchar_t>(a_json[a_at + k]));
+                            if (h < 0) return false;
+                            code = code * 16 + static_cast<std::uint32_t>(h);
+                        }
+                        a_out = code;
+                        return true;
+                    };
                     std::uint32_t code = 0;
-                    bool ok = i + 4 < a_json.size();
-                    for (int k = 1; ok && k <= 4; ++k) {
-                        const int h = detail::Hex(static_cast<wchar_t>(a_json[i + k]));
-                        ok = h >= 0;
-                        code = code * 16 + static_cast<std::uint32_t>(h < 0 ? 0 : h);
-                    }
-                    if (!ok) return {};
+                    if (!hex4(i + 1, code)) return {};
                     i += 4;
+                    if (code >= 0xD800 && code <= 0xDBFF && i + 6 < a_json.size() && a_json[i + 1] == '\\' && a_json[i + 2] == 'u') {
+                        std::uint32_t low = 0;
+                        if (hex4(i + 3, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                            code = 0x10000u + (((code - 0xD800u) << 10) | (low - 0xDC00u));
+                            i += 6;
+                        }
+                    }
                     detail::AppendUtf8(value, code);
                     break;
                 }
@@ -184,7 +202,7 @@ namespace ModManagerFolders {
             const bool bytes = value.rfind("@ByteArray(", 0) == 0 && !value.empty() && value.back() == ')';
             if (bytes) value = value.substr(11, value.size() - 12);
             std::u32string units;
-            const auto decode = [&](const auto& a_text) {
+            const auto decode = [&](const auto& a_text, int a_maxHexDigits) {
                 using Unit = std::make_unsigned_t<std::decay_t<decltype(a_text[0])>>;
                 for (std::size_t i = 0; i < a_text.size(); ++i) {
                     const auto c = static_cast<std::uint32_t>(static_cast<Unit>(a_text[i]));
@@ -197,7 +215,7 @@ namespace ModManagerFolders {
                     case 'x': {
                         std::uint32_t v = 0;
                         int digits = 0;
-                        while (digits < 4 && i + 1 < a_text.size() && detail::Hex(static_cast<wchar_t>(a_text[i + 1])) >= 0) {
+                        while (digits < a_maxHexDigits && i + 1 < a_text.size() && detail::Hex(static_cast<wchar_t>(a_text[i + 1])) >= 0) {
                             v = v * 16 + static_cast<std::uint32_t>(detail::Hex(static_cast<wchar_t>(a_text[++i])));
                             ++digits;
                         }
@@ -217,12 +235,12 @@ namespace ModManagerFolders {
                 }
             };
             if (bytes) {
-                decode(value);
+                decode(value, 2);
                 std::string raw;
                 for (const auto u : units) raw.push_back(static_cast<char>(u & 0xFF));
                 return Wide(raw);  // the bytes are UTF-8
             }
-            decode(Wide(value));  // UTF-8 text first, then its escapes
+            decode(Wide(value), 4);  // UTF-8 text first, then its escapes
             std::wstring out;
             for (const auto u : units) out.push_back(static_cast<wchar_t>(u));  // UTF-16 units as they are
             return out;

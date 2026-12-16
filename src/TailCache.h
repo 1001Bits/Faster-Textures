@@ -175,7 +175,7 @@ namespace TailCache {
             }
             if (ArchiveIndex::ReadAt(read_, slot.at, a_dst, a_what.tailBytes) && XXH64(a_dst, a_what.tailBytes, 0) == slot.hash) return true;
             std::unique_lock lock(slotsLock_);
-            slots_.erase(a_key);
+            if (const auto it = slots_.find(a_key); it != slots_.end() && it->second.at == slot.at && it->second.what == a_what) slots_.erase(it);
             return false;
         }
 
@@ -203,15 +203,16 @@ namespace TailCache {
                 std::vector<std::uint8_t> tail;
                 try {
                     tail.assign(a_tail, a_tail + a_what.tailBytes);
-                } catch (...) {
-                    std::scoped_lock lock(queueLock_);
-                    queuedKeys_.erase(a_key);
-                    queuedBytes_ -= a_what.tailBytes;
-                    return false;
-                }
-                {
                     std::scoped_lock lock(queueLock_);
                     queue_.push_back({a_key, a_what, std::move(tail)});
+                } catch (...) {
+                    {
+                        std::scoped_lock lock(queueLock_);
+                        queuedKeys_.erase(a_key);
+                        queuedBytes_ -= a_what.tailBytes;
+                    }
+                    drained_.notify_all();
+                    return false;
                 }
                 queueWake_.notify_one();
                 return true;
@@ -372,7 +373,9 @@ namespace TailCache {
             for (; at + sizeof(Record) <= raw.size(); at += sizeof(Record)) {
                 Record record;
                 std::memcpy(&record, raw.data() + at, sizeof(record));
-                if (record.check != CheckOf(record) || record.at + record.tailBytes > static_cast<std::uint64_t>(dataBytes.QuadPart)) break;
+                if (record.check != CheckOf(record) || record.tailBytes > static_cast<std::uint64_t>(dataBytes.QuadPart) ||
+                    record.at > static_cast<std::uint64_t>(dataBytes.QuadPart) - record.tailBytes)
+                    break;
                 end = std::max(end, record.at + record.tailBytes);
                 if (!live.contains(record.archive)) {
                     // Not in use now: kept for when it is again, if it is still where it was seen.
@@ -393,31 +396,53 @@ namespace TailCache {
 
         void Writing() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            constexpr std::size_t kMaxBatch = 16;
+            std::vector<Job> batch;
+            std::vector<Record> records;
+            batch.reserve(kMaxBatch);
+            records.reserve(kMaxBatch);
             for (;;) {
-                Job job;
+                batch.clear();
+                records.clear();
                 {
                     std::unique_lock lock(queueLock_);
                     queueWake_.wait(lock, [&] { return stop_ || !queue_.empty(); });
                     if (queue_.empty()) return;
-                    job = std::move(queue_.front());
-                    queue_.pop_front();
+                    while (!queue_.empty() && batch.size() < kMaxBatch) {
+                        batch.push_back(std::move(queue_.front()));
+                        queue_.pop_front();
+                    }
                 }
-                const auto at = used_;
-                Record record{job.key.archive, job.key.offset, at, XXH64(job.tail.data(), job.tail.size(), 0), job.what.headHash, job.what.original, job.what.tailOffset, job.what.tailBytes, 0};
-                record.check = CheckOf(record);
-                const bool ok = !failed_.load(std::memory_order_relaxed) && WriteAt(write_, at, job.tail.data(), job.what.tailBytes) && WriteAt(records_, recordsAt_, &record, sizeof(record));
-                if (ok) {
-                    recordsAt_ += sizeof(record);
+                std::uint64_t cursor = used_;
+                bool tailFailed = failed_.load(std::memory_order_relaxed);
+                for (const auto& job : batch) {
+                    if (tailFailed) break;
+                    const auto at = cursor;
+                    Record record{job.key.archive, job.key.offset, at, XXH64(job.tail.data(), job.tail.size(), 0), job.what.headHash, job.what.original, job.what.tailOffset, job.what.tailBytes, 0};
+                    record.check = CheckOf(record);
+                    if (!WriteAt(write_, at, job.tail.data(), job.what.tailBytes)) {
+                        tailFailed = true;
+                        break;
+                    }
+                    cursor += job.what.tailBytes;
+                    records.push_back(record);
+                }
+                bool recordsOk = !records.empty() && WriteAt(records_, recordsAt_, records.data(), static_cast<std::uint32_t>(records.size() * sizeof(Record)));
+                if (recordsOk) {
+                    recordsAt_ += records.size() * sizeof(Record);
                     std::unique_lock lock(slotsLock_);
-                    slots_[job.key] = {job.what, at, record.hash};
-                } else {
+                    for (std::size_t i = 0; i < records.size(); ++i) slots_[batch[i].key] = {batch[i].what, records[i].at, records[i].hash};
+                }
+                if (tailFailed || (!records.empty() && !recordsOk)) {
                     failed_.store(true, std::memory_order_relaxed);  // a full disk, most likely: no more tries this session
                 }
                 {
                     std::scoped_lock lock(queueLock_);
-                    if (ok) used_ += job.what.tailBytes;
-                    queuedKeys_.erase(job.key);
-                    queuedBytes_ -= job.what.tailBytes;
+                    if (recordsOk) used_ = cursor;
+                    for (const auto& job : batch) {
+                        queuedKeys_.erase(job.key);
+                        queuedBytes_ -= job.what.tailBytes;
+                    }
                 }
                 drained_.notify_all();
             }
@@ -454,7 +479,8 @@ namespace TailCache {
             at += 4;
             if (word == 0) return out == a_total;
             const std::uint32_t size = word & 0x7FFFFFFFu;
-            if (size == 0 || size > a_h.blockMax || at + size > a_size || out >= a_total) return false;
+            const std::size_t checksum = a_h.blockChecksum ? 4 : 0;
+            if (size == 0 || size > a_h.blockMax || at + size + checksum > a_size || out >= a_total) return false;
             const auto room = static_cast<int>(std::min<std::uint64_t>(a_h.blockMax, a_total - out));
             const auto* src = reinterpret_cast<const char*>(a_frame + at);
             auto* dst = reinterpret_cast<char*>(a_dst + out);
@@ -491,7 +517,7 @@ namespace TailCache {
         if (!head) return Filled::kNotNeeded;
         const auto file = SkyrimSource::Parse(head->dds, head->original);
         const auto plan = file ? a_planOf(*file) : std::nullopt;
-        if (!plan || MipTail::CanSkip(head->frame, plan->tailOffset) || head->original > kMaxFillFile) return Filled::kNotNeeded;
+        if (!plan || head->frame.dictionary || MipTail::CanSkip(head->frame, plan->tailOffset) || head->original > kMaxFillFile) return Filled::kNotNeeded;
 
         const auto what = WhatOf(*head, *plan);
         const Key key{a_archive, a_entry.offset};
@@ -500,10 +526,15 @@ namespace TailCache {
 
         a_buffers.raw.resize(a_entry.bytes);
         a_buffers.decoded.resize(head->original);
-        if (!ArchiveIndex::ReadAt(a_entry.handle, a_entry.offset, a_buffers.raw.data(), a_entry.bytes) ||
-            !DecodeFrame(a_buffers.raw.data() + 4, a_buffers.raw.size() - 4, head->frame, a_buffers.decoded.data(), head->original))
-            return Filled::kFailed;
-        a_store.WaitForQueueBelow(32ull << 20);
-        return a_store.Add(key, what, a_buffers.decoded.data() + plan->tailOffset) ? Filled::kAdded : Filled::kHad;
+        const bool ok = ArchiveIndex::ReadAt(a_entry.handle, a_entry.offset, a_buffers.raw.data(), a_entry.bytes) &&
+                        DecodeFrame(a_buffers.raw.data() + 4, a_buffers.raw.size() - 4, head->frame, a_buffers.decoded.data(), head->original);
+        Filled result = Filled::kFailed;
+        if (ok) {
+            a_store.WaitForQueueBelow(32ull << 20);
+            result = a_store.Add(key, what, a_buffers.decoded.data() + plan->tailOffset) ? Filled::kAdded : Filled::kHad;
+        }
+        if (a_buffers.raw.capacity() > (16u << 20)) std::vector<std::uint8_t>().swap(a_buffers.raw);
+        if (a_buffers.decoded.capacity() > (16u << 20)) std::vector<std::uint8_t>().swap(a_buffers.decoded);
+        return result;
     }
 }

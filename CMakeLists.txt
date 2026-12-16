@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.23)
 
-project(FasterTextures VERSION 1.0.4 LANGUAGES CXX)
+project(FasterTextures VERSION 1.0.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,8 +34,10 @@ add_commonlibsse_plugin(
         src/LoadScreenTextures.h
         src/DownscalerRules.h
         src/GpuCompletion.h
+        src/HookPublication.h
         src/Logging.cpp
         src/Logging.h
+        src/ModManagerFolders.h
         src/PCH.h
         src/ArchiveTail.h
         src/MipTail.h
@@ -57,7 +59,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 )
 
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_23)
-target_link_libraries(${PROJECT_NAME} PRIVATE bcrypt ftx_lz4)
+target_link_libraries(${PROJECT_NAME} PRIVATE advapi32 bcrypt ftx_lz4)
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 
 if(MSVC)

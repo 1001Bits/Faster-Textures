@@ -14,6 +14,7 @@
 #include <lz4frame.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -84,6 +85,40 @@ namespace ArchiveTail {
         return std::uint64_t{a_start} + a_stored <= a_unknownReach;
     }
 
+    struct PathPair {
+        PathAnswer first{PathAnswer::kUnknown};
+        PathAnswer second{PathAnswer::kUnknown};
+    };
+
+    // Evaluates two bitmasks in one binary search over a_sorted.
+    [[nodiscard]] inline PathPair LookUpTwo(const std::vector<PathEntry>& a_sorted, std::uint32_t a_start, std::uint32_t a_stored,
+                                            std::uint8_t a_firstBits, std::uint8_t a_secondBits, std::uint64_t a_unknownReach = 0) {
+        if (MaybeUnknown(a_start, a_stored, a_unknownReach)) return {};
+        const auto end = std::upper_bound(a_sorted.begin(), a_sorted.end(), a_start, [](std::uint32_t v, const PathEntry& e) { return v < e.offset; });
+        auto first = end;
+        while (first != a_sorted.begin() && a_start - (first - 1)->offset <= 256)  // 1 + 255: the longest embedded name
+            --first;
+        std::optional<bool> ans1, ans2;
+        bool ambig1 = false, ambig2 = false;
+        for (auto it = first; it != end; ++it) {
+            const std::uint32_t delta = a_start - it->offset;
+            if (a_stored != it->size && (delta == 0 || a_stored != it->size - delta)) continue;
+            const auto bits = std::atomic_ref<const std::uint8_t>(it->match).load(std::memory_order_relaxed);
+            const bool m1 = (bits & a_firstBits) != 0;
+            if (ans1 && *ans1 != m1) ambig1 = true;
+            else ans1 = m1;
+            if (a_secondBits != 0) {
+                const bool m2 = (bits & a_secondBits) != 0;
+                if (ans2 && *ans2 != m2) ambig2 = true;
+                else ans2 = m2;
+            }
+        }
+        const auto toAnswer = [](const std::optional<bool>& a_ans, bool a_ambig) {
+            return a_ambig || !a_ans ? PathAnswer::kUnknown : *a_ans ? PathAnswer::kYes : PathAnswer::kNo;
+        };
+        return {toAnswer(ans1, ambig1), a_secondBits ? toAnswer(ans2, ambig2) : PathAnswer::kUnknown};
+    }
+
     // What the test said about the entry a stream starting at a_start reads,
     // a_stored being the stream's size before it is opened, as in Locate. a_sorted
     // is by offset; a_bits picks which of the test's bits count. Archives can agree
@@ -92,20 +127,7 @@ namespace ArchiveTail {
     // leaves unknown what it could hold.
     [[nodiscard]] inline PathAnswer LookUp(const std::vector<PathEntry>& a_sorted, std::uint32_t a_start, std::uint32_t a_stored,
                                            std::uint8_t a_bits = 1, std::uint64_t a_unknownReach = 0) {
-        if (MaybeUnknown(a_start, a_stored, a_unknownReach)) return PathAnswer::kUnknown;
-        const auto end = std::upper_bound(a_sorted.begin(), a_sorted.end(), a_start, [](std::uint32_t v, const PathEntry& e) { return v < e.offset; });
-        auto first = end;
-        while (first != a_sorted.begin() && a_start - (first - 1)->offset <= 256)  // 1 + 255: the longest embedded name
-            --first;
-        std::optional<bool> answer;
-        for (auto it = first; it != end; ++it) {
-            const std::uint32_t delta = a_start - it->offset;
-            if (a_stored != it->size && (delta == 0 || a_stored != it->size - delta)) continue;
-            const bool match = (it->match & a_bits) != 0;
-            if (answer && *answer != match) return PathAnswer::kUnknown;
-            answer = match;
-        }
-        return !answer ? PathAnswer::kUnknown : *answer ? PathAnswer::kYes : PathAnswer::kNo;
+        return LookUpTwo(a_sorted, a_start, a_stored, a_bits, 0, a_unknownReach).first;
     }
 
     struct Located {
@@ -113,6 +135,8 @@ namespace ArchiveTail {
         std::uint64_t offset{};  // of the entry's original-size field
         std::uint32_t bytes{};   // from there to the entry's end
         std::uint32_t archive{};  // in the index
+        std::uint32_t nameOffset{};  // of the embedded path bstring, if nameBytes > 0
+        std::uint16_t nameBytes{};   // 1 + path length when embedNames is set
     };
 
     // The entry a stream starting at a_start reads, a_stored being the stream's
@@ -134,22 +158,32 @@ namespace ArchiveTail {
         for (auto it = first; it != end; ++it) {
             const auto& e = *it;
             const auto& archive = a_index.archives[e.archive];
+            const std::uint32_t delta = a_start - e.offset;
+            if (!archive.embedNames && delta != 0) continue;
+            if (a_stored != e.size && (delta == 0 || a_stored != e.size - delta)) continue;
             std::uint32_t skip = 0;
             if (archive.embedNames) {
                 std::uint8_t length = 0;
                 if (!ArchiveIndex::ReadAt(archive.handle, e.offset, &length, 1)) return std::nullopt;  // cannot be ruled out
                 skip = 1u + length;
             }
-            const std::uint32_t delta = a_start - e.offset;
             if ((delta != 0 && delta != skip) || skip + 8 > e.size) continue;
-            if (a_stored != e.size && a_stored != e.size - delta) continue;
             // Records sharing one blob (identical files packed once) are one entry.
             if (match && (match->archive != e.archive || match->offset != e.offset)) return std::nullopt;
             match = &e;
             name = skip;
         }
         if (!match) return std::nullopt;
-        return Located{a_index.archives[match->archive].handle, std::uint64_t{match->offset} + name, match->size - name, match->archive};
+        return Located{a_index.archives[match->archive].handle, std::uint64_t{match->offset} + name, match->size - name, match->archive,
+                       match->offset, static_cast<std::uint16_t>(name)};
+    }
+
+    // Reads the embedded path of a located entry (empty when the archive has no embedded names).
+    [[nodiscard]] inline std::string ReadEmbeddedName(const Located& a_entry) {
+        if (a_entry.nameBytes <= 1) return {};
+        std::string name(a_entry.nameBytes - 1, '\0');
+        if (!ArchiveIndex::ReadAt(a_entry.handle, std::uint64_t{a_entry.nameOffset} + 1, name.data(), static_cast<std::uint32_t>(name.size()))) return {};
+        return name;
     }
 
     // The same for an entry whose archive is known: a table's record of it.
@@ -162,7 +196,7 @@ namespace ArchiveTail {
             name = 1u + length;
         }
         if (name + 8 > a_size) return std::nullopt;
-        return Located{archive.handle, std::uint64_t{a_offset} + name, a_size - name, a_archive};
+        return Located{archive.handle, std::uint64_t{a_offset} + name, a_size - name, a_archive, a_offset, static_cast<std::uint16_t>(name)};
     }
 
     struct Head {
@@ -211,22 +245,49 @@ namespace ArchiveTail {
         return ok;
     }
 
-    // The whole decoded entry, a_head.original bytes, into a_dst: any frame layout, linked blocks too.
-    [[nodiscard]] inline bool ReadEntry(const Located& a_entry, const Head& a_head, std::uint8_t* a_dst) {
+    // The whole decoded entry, a_original bytes, into a_dst: any frame layout, linked blocks too.
+    // Reuses a per-thread LZ4F decompression context and loops until the frame ends.
+    [[nodiscard]] inline bool ReadEntry(HANDLE a_handle, std::uint64_t a_frameOffset, std::uint64_t a_frameBytes, std::uint32_t a_original, std::uint8_t* a_dst) {
+        struct ThreadDctx {
+            LZ4F_dctx* ptr = nullptr;
+            ThreadDctx() { LZ4F_createDecompressionContext(&ptr, LZ4F_VERSION); }
+            ~ThreadDctx() {
+                if (ptr) LZ4F_freeDecompressionContext(ptr);
+            }
+        };
         thread_local std::vector<std::uint8_t> frame;
-        if (a_head.frameBytes > (1ull << 30)) return false;
-        frame.resize(static_cast<std::size_t>(a_head.frameBytes));
-        bool ok = ArchiveIndex::ReadAt(a_entry.handle, a_head.frameOffset, frame.data(), static_cast<std::uint32_t>(frame.size()));
-        LZ4F_dctx* context = nullptr;
-        if (ok && !LZ4F_isError(LZ4F_createDecompressionContext(&context, LZ4F_VERSION))) {
-            std::size_t written = a_head.original, read = frame.size();
-            const auto left = LZ4F_decompress(context, a_dst, &written, frame.data(), &read, nullptr);
-            ok = left == 0 && written == a_head.original;  // 0: the frame ended, all of it decoded
-            LZ4F_freeDecompressionContext(context);
-        } else {
-            ok = false;
+        thread_local ThreadDctx dctx;
+        if (!dctx.ptr || a_frameBytes > (1ull << 30)) return false;
+        frame.resize(static_cast<std::size_t>(a_frameBytes));
+        bool ok = ArchiveIndex::ReadAt(a_handle, a_frameOffset, frame.data(), static_cast<std::uint32_t>(frame.size()));
+        if (ok) {
+            std::size_t srcAt = 0, dstAt = 0;
+            std::size_t left = 1;
+            while (left != 0) {
+                std::size_t read = frame.size() - srcAt;
+                std::size_t written = std::size_t{a_original} - dstAt;
+                left = LZ4F_decompress(dctx.ptr, a_dst + dstAt, &written, frame.data() + srcAt, &read, nullptr);
+                if (LZ4F_isError(left)) {
+                    ok = false;
+                    break;
+                }
+                srcAt += read;
+                dstAt += written;
+                if (left != 0 && read == 0 && written == 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok || dstAt != a_original) {
+                LZ4F_resetDecompressionContext(dctx.ptr);
+                ok = false;
+            }
         }
         if (frame.capacity() > (16u << 20)) std::vector<std::uint8_t>().swap(frame);
         return ok;
+    }
+
+    [[nodiscard]] inline bool ReadEntry(const Located& a_entry, const Head& a_head, std::uint8_t* a_dst) {
+        return ReadEntry(a_entry.handle, a_head.frameOffset, a_head.frameBytes, a_head.original, a_dst);
     }
 }

@@ -321,6 +321,15 @@ namespace LoadProfiler {
         }
 
         inline void RefreshThreads(std::unordered_map<std::uint32_t, ThreadTrack>& a_threads, std::uint32_t a_selfTid) {
+            for (auto it = a_threads.begin(); it != a_threads.end();) {
+                DWORD exitCode = 0;
+                if (!GetExitCodeThread(it->second.handle, &exitCode) || exitCode != STILL_ACTIVE) {
+                    CloseHandle(it->second.handle);
+                    it = a_threads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             const DWORD pid = GetCurrentProcessId();
             const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if (snap == INVALID_HANDLE_VALUE) return;

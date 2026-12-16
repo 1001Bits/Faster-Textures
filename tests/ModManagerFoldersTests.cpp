@@ -42,6 +42,7 @@ int main() {
     Require(VortexStagingPath(R"({"instance":"x","stagingPath":"E:\\Vortex Mods\\skyrimse","files":[]})") == L"E:\\Vortex Mods\\skyrimse",
             "Vortex manifest: stagingPath with escaped backslashes");
     Require(VortexStagingPath(R"({ "stagingPath" : "C:\\Mods\\caf\u00e9" })") == L"C:\\Mods\\caf\u00e9", "Vortex manifest: spaces and a \\u escape");
+    Require(VortexStagingPath(R"({"stagingPath":"C:\\Mods\\\uD83D\uDE00"})") == L"C:\\Mods\\\U0001F600", "Vortex manifest: UTF-16 surrogate pair");
     Require(VortexStagingPath(R"({"deploymentMethod":"hardlink"})").empty() && VortexStagingPath("").empty(), "Vortex manifest: none");
 
     const std::string ini = "[General]\r\ngamePath=@ByteArray(C:\\\\Games\\\\Skyrim Special Edition)\r\n[Settings]\r\nbase_directory=D:/MO2 Skyrim\r\n";
@@ -51,8 +52,10 @@ int main() {
     Require(Mo2IniPath(ini, "General", "base_directory").empty(), "ModOrganizer.ini: a key of another section");
     // As QSettings writes them: non-ASCII bytes in a ByteArray, UTF-16 units in a Qt 5 string, UTF-8 from Qt 6, quotes.
     const std::string more = "[General]\r\ngamePath=@ByteArray(D:\\\\Jeux\\\\Mod\\xc3\\xa9les)\r\n"
+                             "hexFollow=@ByteArray(D:\\\\caf\\xc3\\xa9a)\r\n"
                              "[Settings]\r\nbase_directory=D:/Mod\\xe9les\r\nqt6=D:/Mod\xc3\xa9les\r\nquoted=\"D:/A, B\"\r\n";
     Require(Mo2IniPath(more, "General", "gamePath") == L"D:\\Jeux\\Mod\u00e9les", "ModOrganizer.ini: ByteArray UTF-8 bytes written as \\xNN");
+    Require(Mo2IniPath(more, "General", "hexFollow") == L"D:\\caf\u00e9a", "ModOrganizer.ini: ByteArray \\xNN stops at 2 hex digits before 'a'");
     Require(Mo2IniPath(more, "Settings", "base_directory") == L"D:/Mod\u00e9les", "ModOrganizer.ini: a Qt 5 string's \\xNNNN unit");
     Require(Mo2IniPath(more, "Settings", "qt6") == L"D:/Mod\u00e9les", "ModOrganizer.ini: Qt 6's UTF-8 as it is");
     Require(Mo2IniPath(more, "Settings", "quoted") == L"D:/A, B", "ModOrganizer.ini: a quoted value");

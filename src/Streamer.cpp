@@ -256,30 +256,31 @@ namespace {
 
     enum class Eligible { kYes, kUnnamed, kExcluded };
 
-    // The textures the load order's loading screens show, once read at data load (CollectLoadScreenTextures). Never freed.
-    std::atomic<const LoadScreenTextures::Set*> g_loadScreenTextures{nullptr};
-
-    // Every race's face tint masks (lips, cheeks, eye shadow, paint, dirt), once read at data load (CollectTintMasks). The
-    // game copies them into a character's face tint as it builds the face, and the copy keeps what it was made from: a
-    // small mask would leave that face pixelated until it is built again. They load whole. Never freed.
-    std::atomic<const LoadScreenTextures::Set*> g_tintMasks{nullptr};
+    // Combined path-to-bits map (loading screen textures, face tint masks, grass textures), built once at data load.
+    // One hash lookup covers all three sets. Never freed.
+    using PathBitMap = std::unordered_map<std::string, std::uint8_t, LoadScreenTextures::Hash, std::equal_to<>>;
+    std::atomic<const PathBitMap*> g_pathBitMap{nullptr};
+    std::atomic<bool> g_hasLoadScreenTextures{false};
 
     // Which lists a path is on, as bits.
-    std::uint8_t PathBits(std::string_view a_lowerPath) {
+    std::uint8_t PathBits(std::string_view a_lowerPath, bool a_checkArmor = true) {
         std::uint8_t bits = 0;
         const auto path = a_lowerPath.starts_with("data\\") ? a_lowerPath.substr(5) : a_lowerPath;
-        if (const auto* shown = g_loadScreenTextures.load(std::memory_order_acquire); shown && shown->contains(path)) bits |= kLoadScreenBit;
-        if (const auto* tints = g_tintMasks.load(std::memory_order_acquire); tints && tints->contains(path)) bits |= kExcludedBit;
+        if (const auto* map = g_pathBitMap.load(std::memory_order_acquire)) {
+            if (const auto it = map->find(path); it != map->end()) bits |= it->second;
+        }
         for (const auto& part : g_settings.exclude)
             if (a_lowerPath.find(part) != std::string_view::npos) {
                 bits |= kExcludedBit;
                 break;
             }
-        for (const auto& part : g_settings.armorExclude)
-            if (a_lowerPath.find(part) != std::string_view::npos) {
-                bits |= kArmorBit;
-                break;
-            }
+        if (a_checkArmor) {
+            for (const auto& part : g_settings.armorExclude)
+                if (a_lowerPath.find(part) != std::string_view::npos) {
+                    bits |= kArmorBit;
+                    break;
+                }
+        }
         return bits;
     }
 
@@ -289,6 +290,7 @@ namespace {
     };
 
     PathCheck CheckPath(const RE::NiSourceTexture* a_texture, const Stream* a_real, Source a_source) {
+        const auto whole = g_wholeBits.load(std::memory_order_acquire);
         const char* name = a_texture->name.c_str();
         if (name && *name) {
             std::array<char, 512> lower;
@@ -297,18 +299,19 @@ namespace {
                 const char c = name[length] == '/' ? '\\' : name[length];
                 lower[length] = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
             }
-            const auto bits = PathBits(std::string_view(lower.data(), length));
-            return {(bits & g_wholeBits.load(std::memory_order_acquire)) != 0 ? Eligible::kExcluded : Eligible::kYes, (bits & kLoadScreenBit) != 0};
+            const auto bits = PathBits(std::string_view(lower.data(), length), (whole & kArmorBit) != 0);
+            return {(bits & whole) != 0 ? Eligible::kExcluded : Eligible::kYes, (bits & kLoadScreenBit) != 0};
         }
         // Most textures: the game found them by hash. Only an archive's table knows their path.
         const auto* paths = a_source == kStored || a_source == kCompressed ? g_excludedPaths.load(std::memory_order_acquire) : nullptr;
         if (!paths) return {Eligible::kUnnamed, false};
         const auto start = StartOf(a_real);
         const auto reach = g_unreadPathsReach.load(std::memory_order_acquire);
-        switch (ArchiveTail::LookUp(*paths, start, a_real->totalSize, g_wholeBits.load(std::memory_order_acquire), reach)) {
+        const std::uint8_t shownBit = g_hasLoadScreenTextures.load(std::memory_order_acquire) ? kLoadScreenBit : 0;
+        const auto found = ArchiveTail::LookUpTwo(*paths, start, a_real->totalSize, whole, shownBit, reach);
+        switch (found.first) {
         case ArchiveTail::PathAnswer::kYes: return {Eligible::kExcluded, false};
-        case ArchiveTail::PathAnswer::kNo:
-            return {Eligible::kYes, g_loadScreenTextures.load(std::memory_order_acquire) && ArchiveTail::LookUp(*paths, start, a_real->totalSize, kLoadScreenBit, reach) == ArchiveTail::PathAnswer::kYes};
+        case ArchiveTail::PathAnswer::kNo: return {Eligible::kYes, found.second == ArchiveTail::PathAnswer::kYes};
         default: return {Eligible::kUnnamed, false};
         }
     }
@@ -331,7 +334,7 @@ namespace {
     // references of its own, so the game's count never reaches zero.
     class StandIn final : public Stream {
     public:
-        explicit StandIn(Stream* a_real) : real_(a_real) {
+        explicit StandIn(Stream* a_real, bool a_measure) : real_(a_real), measure_(a_measure) {
             *reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(this) + 0x0C) = 0x10000u;
             *reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(this) + 0x10) = 0x10000u;
         }
@@ -360,12 +363,16 @@ namespace {
             }
             const auto result = Open(real_);
             totalSize = real_->totalSize;
+            position_ = 0;
             return result;
         }
 
         void DoClose() override {
             if (!memory_) Close(real_);
         }
+
+        std::uint64_t DoGetKey() const override { return memory_ ? 0 : real_->DoGetKey(); }
+        ErrorCode DoGetInfo(RE::BSResource::Info& a_info) override { return memory_ ? ErrorCode::kUnsupported : real_->DoGetInfo(a_info); }
 
         void DoClone(RE::BSTSmartPointer<Stream>& a_out) const override { real_->DoClone(a_out); }
 
@@ -390,7 +397,8 @@ namespace {
             if (result != ErrorCode::kNone) return result;
             readBytes_ += a_read;
             // The game's loader reads the whole file in its first read.
-            if (position_ == 0 && a_read == totalSize && a_read >= MipTail::kHeaderMax) OnWholeFile(static_cast<std::byte*>(a_buffer), a_read);
+            if (position_ == 0 && a_read == totalSize && a_read >= MipTail::kHeaderMax && (capture_ || measure_))
+                OnWholeFile(static_cast<std::byte*>(a_buffer), a_read);
             position_ += a_read;
             return result;
         }
@@ -398,14 +406,20 @@ namespace {
         ErrorCode DoWrite(const void*, std::uint64_t, std::uint64_t&) const override { return ErrorCode::kUnsupported; }
 
         ErrorCode DoSeek(std::uint64_t a_toSeek, SeekMode a_mode, std::uint64_t& a_sought) const override {
-            if (!memory_) return real_->DoSeek(a_toSeek, a_mode, a_sought);
-            const std::uint64_t total = headerBytes_ + tailBytes_;
-            switch (a_mode) {
-            case SeekMode::kSet: position_ = a_toSeek; break;
-            case SeekMode::kCur: position_ += a_toSeek; break;
-            case SeekMode::kEnd: position_ = total + a_toSeek; break;
+            if (!memory_) {
+                const auto result = real_->DoSeek(a_toSeek, a_mode, a_sought);
+                if (result == ErrorCode::kNone) position_ = a_sought;
+                return result;
             }
-            position_ = std::min(position_, total);
+            const std::int64_t total = static_cast<std::int64_t>(headerBytes_ + tailBytes_);
+            const std::int64_t offset = static_cast<std::int64_t>(a_toSeek);
+            std::int64_t target = 0;
+            switch (a_mode) {
+            case SeekMode::kSet: target = offset; break;
+            case SeekMode::kCur: target = static_cast<std::int64_t>(position_) + offset; break;
+            case SeekMode::kEnd: target = total + offset; break;
+            }
+            position_ = static_cast<std::uint64_t>(std::clamp<std::int64_t>(target, 0, total));
             a_sought = position_;
             return ErrorCode::kNone;
         }
@@ -413,14 +427,13 @@ namespace {
         bool DoGetName(RE::BSFixedString& a_dst) const override { return real_->DoGetName(a_dst); }
 
     private:
-        // Plans for the file just read. With a cut, moves the kept mips up against
-        // headers rewritten for them: the file was read whole anyway, this saves
-        // only the upload. The reported size stays, as the loader insists on it;
-        // the bytes past the kept mips are ignored.
         void OnWholeFile(std::byte* a_data, std::uint64_t a_bytes) const {
-            if (capture_ && std::uint64_t{capture_->what.tailOffset} + capture_->what.tailBytes <= a_bytes) {
+            if (capture_ && a_bytes == capture_->what.original &&
+                std::uint64_t{capture_->what.tailOffset} + capture_->what.tailBytes <= a_bytes &&
+                XXH64(a_data, MipTail::kHeaderMax, 0) == capture_->what.headHash) {
                 if (auto* cache = g_cache.load(std::memory_order_acquire)) cache->Add(capture_->key, capture_->what, reinterpret_cast<const std::uint8_t*>(a_data) + capture_->what.tailOffset);
             }
+            if (!measure_) return;
             file_ = SkyrimSource::Parse(std::span<const std::byte>(a_data, MipTail::kHeaderMax), a_bytes);
             if (!file_) return;
             plan_ = PlanOf(*file_);
@@ -431,7 +444,7 @@ namespace {
         const std::uint8_t* tail_ = nullptr;
         std::size_t headerBytes_ = 0, tailBytes_ = 0;
         const Capture* capture_ = nullptr;
-        bool memory_ = false;
+        bool memory_ = false, measure_ = false;
         mutable std::uint64_t position_ = 0, readTicks_ = 0, readBytes_ = 0;
         mutable std::optional<SkyrimSource::Info> file_;
         mutable std::optional<MipTail::Plan> plan_;
@@ -439,11 +452,19 @@ namespace {
 
     // ── Reading the small mips ───────────────────────────────────────────────
 
+    struct CompressedSource {
+        HANDLE handle = nullptr;
+        std::uint64_t frameOffset = 0;
+        std::uint64_t frameBytes = 0;
+    };
+
     struct SmallLoad {
         SkyrimSource::Info file;
         MipTail::Plan plan;
         std::uint64_t fileBytes{};
         bool fromCache = false;
+        CompressedSource compressed{};
+        std::string embeddedName;  // populated only beside Texture Downscaler when texture->name is empty
     };
 
     struct LoadBuffers {
@@ -453,7 +474,7 @@ namespace {
 
     // From an archive entry: from its end when its blocks can be reached from there,
     // otherwise from the cache, or else whole, keeping the small mips for next time.
-    std::optional<SmallLoad> FromCompressed(const Stream* a_real, LoadBuffers& a_out, std::atomic<std::uint64_t> Totals::*& a_why, std::optional<Capture>& a_capture) {
+    std::optional<SmallLoad> FromCompressed(const Stream* a_real, bool a_needEmbeddedName, LoadBuffers& a_out, std::atomic<std::uint64_t> Totals::*& a_why, std::optional<Capture>& a_capture) {
         const auto* index = g_index.load(std::memory_order_acquire);
         const auto entry = index ? ArchiveTail::Locate(*index, StartOf(a_real), a_real->totalSize, g_unindexedReach.load(std::memory_order_acquire)) : std::nullopt;
         const auto head = entry ? ArchiveTail::ReadHead(*entry) : std::nullopt;
@@ -467,6 +488,7 @@ namespace {
             a_why = &Totals::noPlan;
             return std::nullopt;
         }
+        const CompressedSource source{entry->handle, head->frameOffset, head->frameBytes};
         if (!MipTail::CanSkip(head->frame, plan->tailOffset)) {
             auto* cache = g_cache.load(std::memory_order_acquire);
             if (const auto archive = cache ? g_archiveIds[entry->archive] : 0; archive != 0) {
@@ -475,7 +497,7 @@ namespace {
                 a_out.tail.resize(what.tailBytes);
                 if (cache->Read(key, what, a_out.tail.data())) {
                     a_out.header = head->dds;
-                    return SmallLoad{*file, *plan, head->original, true};
+                    return SmallLoad{*file, *plan, head->original, true, source, a_needEmbeddedName ? ArchiveTail::ReadEmbeddedName(*entry) : std::string()};
                 }
                 a_capture = Capture{key, what};
             }
@@ -488,7 +510,7 @@ namespace {
             return std::nullopt;
         }
         a_out.header = head->dds;
-        return SmallLoad{*file, *plan, head->original, false};
+        return SmallLoad{*file, *plan, head->original, false, source, a_needEmbeddedName ? ArchiveTail::ReadEmbeddedName(*entry) : std::string()};
     }
 
     // From a loose file or a stored archive entry: seek past the top mips. On a
@@ -509,8 +531,9 @@ namespace {
             } else {
                 std::uint64_t sought = 0;
                 a_out.tail.resize(static_cast<std::size_t>(plan->tailBytes));
-                if (clone->DoSeek(plan->tailOffset - a_out.header.size(), SeekMode::kCur, sought) == ErrorCode::kNone && ReadAll(clone, a_out.tail.data(), plan->tailBytes))
-                    result = SmallLoad{*file, *plan, clone->totalSize, false};
+                if (clone->DoSeek(plan->tailOffset - a_out.header.size(), SeekMode::kCur, sought) == ErrorCode::kNone && sought == plan->tailOffset &&
+                    ReadAll(clone, a_out.tail.data(), plan->tailBytes))
+                    result = SmallLoad{*file, *plan, clone->totalSize, false, {}, {}};
             }
         }
         Close(clone);
@@ -522,7 +545,8 @@ namespace {
 
     struct Record {
         RE::NiSourceTexture* owner = nullptr;
-        Stream* stream = nullptr;  // holds a reference
+        Stream* stream = nullptr;  // holds a reference when compressed.handle == nullptr
+        CompressedSource compressed{};
         ID3D11Texture2D* expectedTexture = nullptr;
         ID3D11ShaderResourceView* expectedView = nullptr;
         // References of its own to the two above, for as long as it is compared against them: were they freed, a texture
@@ -539,8 +563,11 @@ namespace {
 
     std::mutex g_lock;
     std::condition_variable g_wake;
-    std::unordered_map<const RE::NiSourceTexture*, RecordPtr> g_records;
-    std::deque<RecordPtr> g_waiting, g_drawnFirst, g_shownFirst;
+    // Immortal containers: never destroyed under the Windows loader lock at DLL_PROCESS_DETACH, where COM Release() can deadlock.
+    auto& g_records = *new std::unordered_map<const RE::NiSourceTexture*, RecordPtr>();
+    auto& g_waiting = *new std::deque<RecordPtr>();
+    auto& g_drawnFirst = *new std::deque<RecordPtr>();
+    auto& g_shownFirst = *new std::deque<RecordPtr>();
     std::atomic<std::uint32_t> g_pending{0};
 
     // Frame times between loading screens: what full textures arriving cost, if
@@ -579,7 +606,7 @@ namespace {
         std::uint64_t frame = 0;
         bool issued = false;
     };
-    std::array<GpuStamp, 8> g_gpuStamps;
+    auto& g_gpuStamps = *new std::array<GpuStamp, 8>();
     std::uint64_t g_gpuFrame = 0, g_gpuPrevFrame = 0, g_gpuPrevStamp = 0;
     bool g_gpuStampsReady = false, g_gpuStampsFailed = false;
 
@@ -634,10 +661,65 @@ namespace {
     std::atomic<std::uint64_t> g_releases{0}, g_releaseTicks{0}, g_worstReleaseTicks{0};
     std::atomic<std::uint64_t> g_creations{0}, g_createdBytes{0}, g_worstCreationTicks{0};
 
-    // What the frame before a hitch held, for its log line.
+    // What the frame before a hitch held, for its log line. Logged off the render thread so Present never flushes the log file.
     constexpr std::uint32_t kHitchLinesPerScreen = 8;
     enum class WorkerDoing : std::uint32_t { kNothing, kReading, kWaitingForRoom, kCreating };
-    std::atomic<WorkerDoing> g_workerDoing{WorkerDoing::kNothing};
+    std::atomic<std::uint32_t> g_workersReading{0}, g_workersWaiting{0}, g_workersCreating{0};
+
+    struct WorkerStateScope {
+        std::atomic<std::uint32_t>* counter = nullptr;
+        void Set(std::atomic<std::uint32_t>* a_next) {
+            if (counter == a_next) return;
+            if (counter) counter->fetch_sub(1, std::memory_order_relaxed);
+            counter = a_next;
+            if (counter) counter->fetch_add(1, std::memory_order_relaxed);
+        }
+        ~WorkerStateScope() { Set(nullptr); }
+    };
+
+    WorkerDoing CurrentWorkerDoing() {
+        if (g_workersCreating.load(std::memory_order_relaxed) != 0) return WorkerDoing::kCreating;
+        if (g_workersWaiting.load(std::memory_order_relaxed) != 0) return WorkerDoing::kWaitingForRoom;
+        if (g_workersReading.load(std::memory_order_relaxed) != 0) return WorkerDoing::kReading;
+        return WorkerDoing::kNothing;
+    }
+
+    struct HitchEvent {
+        double seconds = 0.0, since = 0.0;
+        std::int64_t hookTicks = 0, presentTicks = 0;
+        std::uint64_t creations = 0, createdBytes = 0, longestCreation = 0;
+        std::uint32_t swaps = 0, releases = 0;
+        WorkerDoing doing = WorkerDoing::kNothing;
+    };
+    constexpr std::uint32_t kHitchRingSize = 16;
+    std::array<HitchEvent, kHitchRingSize> g_hitchRing{};
+    std::atomic<std::uint32_t> g_hitchWrite{0}, g_hitchRead{0};
+    std::mutex g_hitchLogLock;
+
+    void PushHitch(const HitchEvent& a_event) {
+        const auto write = g_hitchWrite.load(std::memory_order_relaxed);
+        if (write - g_hitchRead.load(std::memory_order_acquire) >= kHitchRingSize) return;
+        g_hitchRing[write & (kHitchRingSize - 1)] = a_event;
+        g_hitchWrite.store(write + 1, std::memory_order_release);
+    }
+
+    void FlushHitches() {
+        if (g_hitchRead.load(std::memory_order_relaxed) == g_hitchWrite.load(std::memory_order_acquire)) return;
+        std::scoped_lock lock(g_hitchLogLock);
+        auto read = g_hitchRead.load(std::memory_order_relaxed);
+        const auto write = g_hitchWrite.load(std::memory_order_acquire);
+        static constexpr std::array<const char*, 4> kDoing{"idle", "reading", "waiting for room", "creating"};
+        while (read != write) {
+            const auto event = g_hitchRing[read & (kHitchRingSize - 1)];
+            ++read;
+            g_hitchRead.store(read, std::memory_order_release);
+            SKSE::log::info("[hitch] {:.1f} ms, {:.2f} s after the loading screen: this plugin {:.1f} ms, Present {:.1f} ms; {} full textures created ({:.0f} MiB), longest {:.1f} ms, worker {}; {} swapped and {} released the frame before",
+                            1000.0 * event.seconds, event.since, 1000.0 * QpcSeconds(event.hookTicks), 1000.0 * QpcSeconds(event.presentTicks),
+                            event.creations, MiB(event.createdBytes), 1000.0 * QpcSeconds(static_cast<std::int64_t>(event.longestCreation)),
+                            kDoing[static_cast<std::size_t>(event.doing)], event.swaps, event.releases);
+        }
+    }
+
     std::atomic<std::uint64_t> g_frameCreations{0}, g_frameCreatedBytes{0}, g_frameLongestCreation{0};
     std::atomic<std::int64_t> g_lastHookTicks{0}, g_lastPresentCallTicks{0};
     std::atomic<std::uint32_t> g_lastFrameSwaps{0}, g_lastFrameReleases{0}, g_hitchLines{0};
@@ -659,18 +741,20 @@ namespace {
         const auto perFrame = g_settings.uploadBytesPerFrame;
         if (perFrame <= 0) return;
 
-        auto typical = g_typicalFrameTicks.load(std::memory_order_relaxed);
-        const bool late = typical != 0 && a_frameTicks > typical + typical / 2 && QpcSeconds(a_frameTicks) > 0.020;
-        typical = typical == 0 ? a_frameTicks : typical + (std::min(a_frameTicks, typical * 2) - typical) / 16;
-        g_typicalFrameTicks.store(typical, std::memory_order_relaxed);
+        if (!g_loading.load(std::memory_order_relaxed)) {
+            auto typical = g_typicalFrameTicks.load(std::memory_order_relaxed);
+            const bool late = typical != 0 && a_frameTicks > typical + typical / 2 && QpcSeconds(a_frameTicks) > 0.020;
+            typical = typical == 0 ? a_frameTicks : typical + (std::min(a_frameTicks, typical * 2) - typical) / 16;
+            g_typicalFrameTicks.store(typical, std::memory_order_relaxed);
 
-        const auto held = g_framesHeld.load(std::memory_order_relaxed);
-        if (late && held < kMostFramesHeld) {
-            g_framesHeld.store(held + 1, std::memory_order_relaxed);
-            g_framesHeldThisScreen.fetch_add(1, std::memory_order_relaxed);
-            return;
+            const auto held = g_framesHeld.load(std::memory_order_relaxed);
+            if (late && held < kMostFramesHeld) {
+                g_framesHeld.store(held + 1, std::memory_order_relaxed);
+                g_framesHeldThisScreen.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            g_framesHeld.store(0, std::memory_order_relaxed);
         }
-        g_framesHeld.store(0, std::memory_order_relaxed);
 
         auto budget = perFrame;
         if (a_sinceLoad > 0) {
@@ -681,12 +765,13 @@ namespace {
         if (credit > budget) g_uploadCredit.fetch_sub(credit - budget, std::memory_order_acq_rel);
     }
 
-    void WaitForUploadRoom(std::uint64_t a_bytes) {
+    void WaitForUploadRoom(std::uint64_t a_bytes, WorkerStateScope& a_state) {
         if (g_settings.uploadBytesPerFrame <= 0) return;
-        g_workerDoing.store(WorkerDoing::kWaitingForRoom, std::memory_order_relaxed);
+        a_state.Set(&g_workersWaiting);
         while (g_uploadCredit.load(std::memory_order_acquire) <= 0) {
-            // No frames, so nothing to protect and nothing to refill it.
-            if (QpcSeconds(Qpc() - g_lastPresent.load(std::memory_order_relaxed)) > 0.1) break;
+            if (g_presentLost.load(std::memory_order_acquire)) return;
+            // No frames, so nothing to protect and nothing to refill it; leave credit untouched.
+            if (QpcSeconds(Qpc() - g_lastPresent.load(std::memory_order_relaxed)) > 0.1) return;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         g_uploadCredit.fetch_sub(static_cast<std::int64_t>(a_bytes), std::memory_order_acq_rel);
@@ -697,20 +782,76 @@ namespace {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11ShaderResourceView> view;
         ComPtr<ID3D11Query> completion;  // for the texture it replaces: made by the worker, so the swap creates nothing
+        std::uint16_t smallWidth = 0, smallHeight = 0;
+        std::uint16_t fullWidth = 0, fullHeight = 0;
+        std::uint8_t smallMips = 0, fullMips = 0;
     };
-    std::deque<Ready> g_ready;
+    auto& g_ready = *new std::deque<Ready>();
     std::atomic<std::uint32_t> g_swapsOnScreen{0};  // full textures swapped in while a loading screen was up
     std::atomic<std::uint32_t> g_activeWorkers{0};
     std::atomic<std::uint64_t> g_upgradeReadBytes{0}, g_upgradeReadTicks{0}, g_upgradeCreateTicks{0};
     std::mutex g_creditLock;
 
-    void FinishLocked(const RecordPtr& a_record) {
+    struct Retired {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> view;
+        ComPtr<ID3D11Query> completion;
+    };
+    auto& g_retired = *new std::deque<Retired>();
+    // What the graphics card is done with. A worker frees it: on the render thread that waited behind whatever texture a
+    // worker was creating, 17 to 23 ms in the frames logged.
+    std::mutex g_doneLock;
+    auto& g_done = *new std::vector<Retired>();
+    std::atomic<bool> g_hasDone{false};
+
+    void FreeDone() {
+        if (!g_hasDone.load(std::memory_order_acquire)) return;
+        std::vector<Retired> done;
+        {
+            std::scoped_lock lock(g_doneLock);
+            done.swap(g_done);
+            g_hasDone.store(false, std::memory_order_release);
+        }
+    }
+
+    // References extracted while holding g_lock so Release() never runs under g_lock.
+    struct Extracted {
+        Stream* stream = nullptr;
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> view;
+    };
+
+    void ReleaseExtracted(Extracted& a_extracted) {
+        if (a_extracted.stream) {
+            Release(a_extracted.stream);
+            a_extracted.stream = nullptr;
+        }
+        a_extracted.texture.Reset();
+        a_extracted.view.Reset();
+    }
+
+    void DeferExtractedCom(Extracted& a_extracted) {
+        if (a_extracted.stream) {
+            Release(a_extracted.stream);
+            a_extracted.stream = nullptr;
+        }
+        if (a_extracted.texture || a_extracted.view) {
+            {
+                std::scoped_lock lock(g_doneLock);
+                g_done.push_back({std::move(a_extracted.texture), std::move(a_extracted.view), {}});
+                g_hasDone.store(true, std::memory_order_release);
+            }
+            g_wake.notify_one();
+        }
+    }
+
+    void FinishLocked(const RecordPtr& a_record, Extracted& a_out) {
         if (a_record->stream) {
-            Release(a_record->stream);
+            a_out.stream = a_record->stream;
             a_record->stream = nullptr;
         }
-        a_record->heldTexture.Reset();
-        a_record->heldView.Reset();
+        a_out.texture = std::move(a_record->heldTexture);
+        a_out.view = std::move(a_record->heldView);
         if (g_records.erase(a_record->owner) != 0) g_pending.fetch_sub(1, std::memory_order_relaxed);
     }
 
@@ -722,12 +863,34 @@ namespace {
     // that size past its hook, and a texture whose small version is already that small is final. Its own hook still cuts the
     // small versions: it wraps this plugin's, installed later, and names the texture from the real stream.
 
+    struct FileStamp {
+        std::uint64_t mtime = 0, size = 0;
+        bool exists = false;
+        bool operator==(const FileStamp&) const = default;
+    };
+
+    FileStamp StatFile(const char* a_path) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExA(a_path, GetFileExInfoStandard, &data)) return {};
+        const auto mtime = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+        const auto size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        return {mtime, size, true};
+    }
+
     bool g_downscalerInstalled = false;
     std::atomic<std::shared_ptr<const DownscalerRules::Rules>> g_downscaler;  // null when it is not installed or switched off
+    std::mutex g_downscalerReadLock;
+    FileStamp g_downscalerStamp{};
+    bool g_downscalerStampValid = false;
 
     // Its ini again: its menu writes there, and a change applies to textures loaded afterwards.
     void ReadDownscalerRules() {
         if (!g_downscalerInstalled) return;
+        std::scoped_lock readLock(g_downscalerReadLock);
+        const auto stamp = StatFile("Data/SKSE/Plugins/TextureDownscaler.ini");
+        if (g_downscalerStampValid && stamp == g_downscalerStamp) return;
+        g_downscalerStamp = stamp;
+        g_downscalerStampValid = true;
         auto rules = std::make_shared<DownscalerRules::Rules>();
         CSimpleIniA ini;
         ini.SetUnicode();
@@ -751,21 +914,25 @@ namespace {
         g_downscaler.store(std::move(rules), std::memory_order_release);
     }
 
-    // The name it goes by: the stream's own, or else the texture's. Many come through without either, and it then uses the
-    // Diffuse limit; so does this.
-    std::string DownscalerName(const RE::NiSourceTexture* a_texture, const Stream* a_real) {
+    // The name it goes by: the stream's own, or the texture's, or the BSA's embedded name. Many come through without any,
+    // and it then uses the Diffuse limit; so does this.
+    std::string DownscalerName(const RE::NiSourceTexture* a_texture, const Stream* a_real, std::string_view a_embeddedName) {
         RE::BSFixedString name;
         a_real->DoGetName(name);
         std::string_view text = name.c_str() ? name.c_str() : "";
         if (text.empty() && a_texture->name.c_str()) text = a_texture->name.c_str();
+        if (text.empty()) text = a_embeddedName;
         return DownscalerRules::Fold(text);
     }
 
-    void Track(RE::NiSourceTexture* a_texture, Stream* a_stream, const SkyrimSource::Info& a_file, std::uint64_t a_fileBytes, std::uint32_t a_downscalerSkip, bool a_shown) {
+    void Track(RE::NiSourceTexture* a_texture, Stream* a_stream, const CompressedSource& a_compressed, const SkyrimSource::Info& a_file, std::uint64_t a_fileBytes, std::uint32_t a_downscalerSkip, bool a_shown) {
         auto record = std::make_shared<Record>();
         record->owner = a_texture;
-        record->stream = a_stream;
-        AddRef(a_stream);
+        record->compressed = a_compressed;
+        if (!a_compressed.handle) {
+            record->stream = a_stream;
+            AddRef(a_stream);
+        }
         record->expectedTexture = reinterpret_cast<ID3D11Texture2D*>(a_texture->rendererTexture->texture);
         record->expectedView = reinterpret_cast<ID3D11ShaderResourceView*>(a_texture->rendererTexture->resourceView);
         record->heldTexture = record->expectedTexture;
@@ -773,17 +940,19 @@ namespace {
         record->file = a_file;
         record->fileBytes = a_fileBytes;
         record->downscalerSkip = a_downscalerSkip;
+        Extracted extracted;
         {
             std::scoped_lock lock(g_lock);
             if (const auto old = g_records.find(a_texture); old != g_records.end()) {
                 // Created again before its full version arrived: the older request is void.
                 old->second->dead = true;
-                FinishLocked(old->second);
+                FinishLocked(old->second, extracted);
             }
             g_records.emplace(a_texture, record);
             (a_shown ? g_shownFirst : g_waiting).push_back(std::move(record));
             g_pending.fetch_add(1, std::memory_order_relaxed);
         }
+        ReleaseExtracted(extracted);
         g_wake.notify_one();
     }
 
@@ -809,41 +978,87 @@ namespace {
     enum class Sharing { kNone, kProbing, kConfirmed, kFailed };
     std::atomic<Sharing> g_sharing{Sharing::kNone};
     std::vector<std::string> g_spsExclude;
-    std::unordered_map<const RE::NiSourceTexture*, RecordPtr> g_handed;  // while probing, under g_lock
+    auto& g_handed = *new std::unordered_map<const RE::NiSourceTexture*, RecordPtr>();  // while probing, under g_lock
     std::atomic<std::uint32_t> g_handedCount{0};
     std::atomic<std::int64_t> g_probingSince{0};
 
-    // What became of the handed textures, for the log. SPS tags every texture it swaps in.
+#ifdef FASTER_TEXTURES_BENCH
+    // Bench only: what became of the handed textures, for the log. SPS tags every texture it swaps in.
+    // Logged on the render thread inside Hook_Present so reading rendererTexture->texture cannot race SPS.
     struct HandedWatch {
-        const ID3D11Texture2D* loaded;
-        std::uint32_t fullWidth;
+        ComPtr<ID3D11Texture2D> loaded;
+        std::uint32_t fullWidth = 0;
     };
-    std::unordered_map<const RE::NiSourceTexture*, HandedWatch> g_handedWatch;  // under g_lock
+    auto& g_handedWatch = *new std::unordered_map<const RE::NiSourceTexture*, HandedWatch>();  // under g_lock
     std::atomic<std::uint32_t> g_handedWatchCount{0};
+    std::atomic<bool> g_logHandedWanted{false};
 
     void LogHanded() {
-        std::scoped_lock lock(g_lock);
-        if (g_handedWatch.empty()) return;
-        std::uint32_t asLoaded = 0, bySps = 0, atFull = 0, other = 0;
-        for (const auto& [texture, watch] : g_handedWatch) {
-            const auto* renderer = texture->rendererTexture;
-            auto* current = renderer ? reinterpret_cast<ID3D11Texture2D*>(renderer->texture) : nullptr;
-            if (current == watch.loaded) {
-                ++asLoaded;
-                continue;
+        std::uint32_t total = 0, asLoaded = 0, bySps = 0, atFull = 0, other = 0;
+        {
+            std::scoped_lock lock(g_lock);
+            if (g_handedWatch.empty()) return;
+            total = static_cast<std::uint32_t>(g_handedWatch.size());
+            for (const auto& [texture, watch] : g_handedWatch) {
+                const auto* renderer = texture->rendererTexture;
+                auto* current = renderer ? reinterpret_cast<ID3D11Texture2D*>(renderer->texture) : nullptr;
+                if (current == watch.loaded.Get()) {
+                    ++asLoaded;
+                    continue;
+                }
+                SpsTag tag{};
+                UINT size = sizeof(tag);
+                if (!current || FAILED(current->GetPrivateData(kSpsTagGuid, &size, &tag)) || size != sizeof(tag) || tag.magic != kSpsTagMagic) {
+                    ++other;
+                    continue;
+                }
+                ++bySps;
+                D3D11_TEXTURE2D_DESC desc{};
+                current->GetDesc(&desc);
+                if (desc.Width >= watch.fullWidth) ++atFull;
             }
-            SpsTag tag{};
-            UINT size = sizeof(tag);
-            if (!current || FAILED(current->GetPrivateData(kSpsTagGuid, &size, &tag)) || size != sizeof(tag) || tag.magic != kSpsTagMagic) {
-                ++other;
-                continue;
-            }
-            ++bySps;
-            D3D11_TEXTURE2D_DESC desc{};
-            current->GetDesc(&desc);
-            if (desc.Width >= watch.fullWidth) ++atFull;
         }
-        SKSE::log::info("[stream] of {} textures handed to Skyrim Performance Solution and still loaded: {} as loaded, {} replaced by it ({} at full size), {} changed by something else", g_handedWatch.size(), asLoaded, bySps, atFull, other);
+        SKSE::log::info("[stream] of {} textures handed to Skyrim Performance Solution and still loaded: {} as loaded, {} replaced by it ({} at full size), {} changed by something else", total, asLoaded, bySps, atFull, other);
+    }
+#endif
+
+    void RetireExisting(RE::NiSourceTexture* a_texture) {
+        if (!a_texture) return;
+        if (g_pending.load(std::memory_order_acquire) == 0 && g_handedCount.load(std::memory_order_acquire) == 0
+#ifdef FASTER_TEXTURES_BENCH
+            && g_handedWatchCount.load(std::memory_order_acquire) == 0
+#endif
+        )
+            return;
+        Extracted fromRecord, fromHanded;
+#ifdef FASTER_TEXTURES_BENCH
+        ComPtr<ID3D11Texture2D> fromWatch;
+#endif
+        {
+            std::scoped_lock lock(g_lock);
+            if (const auto it = g_records.find(a_texture); it != g_records.end()) {
+                const auto record = it->second;
+                record->dead = true;
+                FinishLocked(record, fromRecord);
+            }
+#ifdef FASTER_TEXTURES_BENCH
+            if (const auto it = g_handedWatch.find(a_texture); it != g_handedWatch.end()) {
+                fromWatch = std::move(it->second.loaded);
+                g_handedWatch.erase(it);
+                g_handedWatchCount.store(static_cast<std::uint32_t>(g_handedWatch.size()), std::memory_order_release);
+            }
+#endif
+            if (const auto it = g_handed.find(a_texture); it != g_handed.end()) {
+                fromHanded.stream = it->second->stream;
+                it->second->stream = nullptr;
+                fromHanded.texture = std::move(it->second->heldTexture);
+                fromHanded.view = std::move(it->second->heldView);
+                g_handed.erase(it);
+                g_handedCount.store(static_cast<std::uint32_t>(g_handed.size()), std::memory_order_release);
+            }
+        }
+        ReleaseExtracted(fromRecord);
+        ReleaseExtracted(fromHanded);
     }
 
     bool SpsCanManage(const RE::NiSourceTexture* a_texture) {
@@ -856,22 +1071,32 @@ namespace {
         return std::ranges::none_of(g_spsExclude, [&](const std::string& a_part) { return path.find(a_part) != std::string::npos; });
     }
 
-    void HandToSps(RE::NiSourceTexture* a_texture, Stream* a_stream, const SkyrimSource::Info& a_file, std::uint64_t a_fileBytes) {
+    void HandToSps(RE::NiSourceTexture* a_texture, Stream* a_stream, const CompressedSource& a_compressed, const SkyrimSource::Info& a_file, std::uint64_t a_fileBytes) {
         auto* resource = reinterpret_cast<ID3D11Resource*>(a_texture->rendererTexture->texture);
         const SpsTag tag{kSpsTagMagic, kSpsTagFile | kSpsTagReduced, a_file.width, a_file.height, a_file.mips, 0};
         resource->SetPrivateData(kSpsTagGuid, sizeof(tag), &tag);
         Add(&Totals::handedToSps, 1);
+#ifdef FASTER_TEXTURES_BENCH
         {
-            std::scoped_lock lock(g_lock);
-            g_handedWatch.insert_or_assign(a_texture, HandedWatch{reinterpret_cast<ID3D11Texture2D*>(resource), a_file.width});
-            g_handedWatchCount.store(static_cast<std::uint32_t>(g_handedWatch.size()), std::memory_order_release);
+            ComPtr<ID3D11Texture2D> oldWatch;
+            {
+                std::scoped_lock lock(g_lock);
+                auto& entry = g_handedWatch[a_texture];
+                oldWatch = std::move(entry.loaded);
+                entry = HandedWatch{reinterpret_cast<ID3D11Texture2D*>(resource), a_file.width};
+                g_handedWatchCount.store(static_cast<std::uint32_t>(g_handedWatch.size()), std::memory_order_release);
+            }
         }
+#endif
         if (g_sharing.load(std::memory_order_acquire) != Sharing::kProbing) return;
 
         auto record = std::make_shared<Record>();
         record->owner = a_texture;
-        record->stream = a_stream;
-        AddRef(a_stream);
+        record->compressed = a_compressed;
+        if (!a_compressed.handle) {
+            record->stream = a_stream;
+            AddRef(a_stream);
+        }
         record->expectedTexture = reinterpret_cast<ID3D11Texture2D*>(a_texture->rendererTexture->texture);
         record->expectedView = reinterpret_cast<ID3D11ShaderResourceView*>(a_texture->rendererTexture->resourceView);
         record->heldTexture = record->expectedTexture;
@@ -879,15 +1104,40 @@ namespace {
         record->file = a_file;
         record->fileBytes = a_fileBytes;
         record->queued = false;
-        std::scoped_lock lock(g_lock);
-        if (const auto old = g_handed.find(a_texture); old != g_handed.end()) {
-            Release(old->second->stream);
-            old->second->heldTexture.Reset();
-            old->second->heldView.Reset();
-            g_handed.erase(old);
+        Extracted extracted;
+        bool wake = false;
+        {
+            std::scoped_lock lock(g_lock);
+            const auto sharing = g_sharing.load(std::memory_order_acquire);
+            if (sharing == Sharing::kConfirmed) {
+                extracted.stream = record->stream;
+                record->stream = nullptr;
+                extracted.texture = std::move(record->heldTexture);
+                extracted.view = std::move(record->heldView);
+            } else if (sharing == Sharing::kFailed) {
+                record->queued = true;
+                if (const auto old = g_records.find(a_texture); old != g_records.end()) {
+                    old->second->dead = true;
+                    FinishLocked(old->second, extracted);
+                }
+                g_records.emplace(a_texture, record);
+                g_waiting.push_back(std::move(record));
+                g_pending.fetch_add(1, std::memory_order_relaxed);
+                wake = true;
+            } else {
+                if (const auto old = g_handed.find(a_texture); old != g_handed.end()) {
+                    extracted.stream = old->second->stream;
+                    old->second->stream = nullptr;
+                    extracted.texture = std::move(old->second->heldTexture);
+                    extracted.view = std::move(old->second->heldView);
+                    g_handed.erase(old);
+                }
+                g_handed.emplace(a_texture, std::move(record));
+                g_handedCount.store(static_cast<std::uint32_t>(g_handed.size()), std::memory_order_release);
+            }
         }
-        g_handed.emplace(a_texture, std::move(record));
-        g_handedCount.store(static_cast<std::uint32_t>(g_handed.size()), std::memory_order_release);
+        ReleaseExtracted(extracted);
+        if (wake) g_wake.notify_one();
     }
 
     // Called now and then by the worker while it is not known whether SPS reads the tag.
@@ -898,37 +1148,53 @@ namespace {
         if (QpcSeconds(now - lastCheck) < 1.0) return;
         lastCheck = now;
 
-        std::scoped_lock lock(g_lock);
-        const bool taken = std::ranges::any_of(g_handed, [](const auto& a_entry) {
-            const auto* current = a_entry.second->owner->rendererTexture;
-            return current && reinterpret_cast<ID3D11Texture2D*>(current->texture) != a_entry.second->expectedTexture;
-        });
-        if (taken) {
-            for (auto& [texture, record] : g_handed) {
-                Release(record->stream);
-                record->heldTexture.Reset();
-                record->heldView.Reset();
+        std::vector<Extracted> toFree;
+        bool confirmed = false;
+        std::size_t failedCount = 0;
+        {
+            std::scoped_lock lock(g_lock);
+            const bool taken = std::ranges::any_of(g_handed, [](const auto& a_entry) {
+                const auto* current = a_entry.second->owner->rendererTexture;
+                return current && reinterpret_cast<ID3D11Texture2D*>(current->texture) != a_entry.second->expectedTexture;
+            });
+            if (taken) {
+                toFree.reserve(g_handed.size());
+                for (auto& [texture, record] : g_handed) {
+                    toFree.push_back({record->stream, std::move(record->heldTexture), std::move(record->heldView)});
+                    record->stream = nullptr;
+                }
+                g_handed.clear();
+                g_handedCount.store(0, std::memory_order_release);
+                g_sharing.store(Sharing::kConfirmed, std::memory_order_release);
+                confirmed = true;
+            } else {
+                const auto since = g_probingSince.load(std::memory_order_acquire);
+                if (g_loading.load(std::memory_order_acquire) || since == 0 || QpcSeconds(now - since) < 120.0) return;
+                failedCount = g_handed.size();
+                for (auto& [texture, record] : g_handed) {
+                    if (const auto old = g_records.find(texture); old != g_records.end()) {
+                        old->second->dead = true;
+                        Extracted oldExtracted;
+                        FinishLocked(old->second, oldExtracted);
+                        toFree.push_back(std::move(oldExtracted));
+                    }
+                    record->queued = true;
+                    g_records.emplace(texture, record);
+                    g_waiting.push_back(record);
+                    g_pending.fetch_add(1, std::memory_order_relaxed);
+                }
+                g_handed.clear();
+                g_handedCount.store(0, std::memory_order_release);
+                g_sharing.store(Sharing::kFailed, std::memory_order_release);
             }
-            g_handed.clear();
-            g_handedCount.store(0, std::memory_order_release);
-            g_sharing.store(Sharing::kConfirmed, std::memory_order_release);
+        }
+        for (auto& item : toFree) ReleaseExtracted(item);
+        if (confirmed) {
             SKSE::log::info("[stream] Skyrim Performance Solution is managing the textures handed to it");
-            return;
+        } else {
+            SKSE::log::warn("[stream] Skyrim Performance Solution took over none of the {} textures handed to it in two minutes, so it no longer reads the tag; upgrading them here", failedCount);
+            g_wake.notify_all();
         }
-        const auto since = g_probingSince.load(std::memory_order_acquire);
-        if (g_loading.load(std::memory_order_acquire) || since == 0 || QpcSeconds(now - since) < 120.0) return;
-
-        SKSE::log::warn("[stream] Skyrim Performance Solution took over none of the {} textures handed to it in two minutes, so it no longer reads the tag; upgrading them here", g_handed.size());
-        for (auto& [texture, record] : g_handed) {
-            record->queued = true;
-            g_records.insert_or_assign(texture, record);
-            g_waiting.push_back(record);
-            g_pending.fetch_add(1, std::memory_order_relaxed);
-        }
-        g_handed.clear();
-        g_handedCount.store(0, std::memory_order_release);
-        g_sharing.store(Sharing::kFailed, std::memory_order_release);
-        g_wake.notify_one();
     }
 
 #ifdef FASTER_TEXTURES_BENCH
@@ -987,6 +1253,7 @@ namespace {
 
     void Hook_CreateTexture(void* a_manager, RE::NiSourceTexture* a_texture) {
         const auto original = g_originalCreate.load(std::memory_order_acquire);
+        if (a_texture) RetireExisting(a_texture);
         auto* real = a_texture ? a_texture->resourceStream : nullptr;
         if (!real) return original(a_manager, a_texture);
         if (!StreamLiveness::LooksAlive(real, g_gameImageStart, g_gameImageEnd)) {
@@ -1018,9 +1285,10 @@ namespace {
         else if (eligible == Eligible::kExcluded) why = &Totals::excluded;
         else if (eligible == Eligible::kUnnamed) why = &Totals::unnamed;
         else if (stream) {
+            const bool needEmbeddedName = g_downscalerInstalled && !(a_texture->name.c_str() && *a_texture->name.c_str());
             // Nothing may unwind into the game's loader: out of memory here only means this texture loads whole.
             try {
-                reduced = source == kCompressed ? FromCompressed(real, buffers, why, capture) : FromFile(real, buffers, why);
+                reduced = source == kCompressed ? FromCompressed(real, needEmbeddedName, buffers, why, capture) : FromFile(real, buffers, why);
             } catch (const std::exception&) {
                 reduced.reset();
                 why = &Totals::failed;
@@ -1028,23 +1296,40 @@ namespace {
             smallTicks = static_cast<std::uint64_t>(Qpc() - started);
         }
 
-        StandIn standIn(real);
+        StandIn standIn(real, !stream);
         if (capture) standIn.KeepTail(*capture);
         if (reduced) {
             MipTail::RewriteHeader(buffers.header, reduced->file, reduced->plan);
             standIn.Serve(buffers.header.data(), reduced->file.offset, buffers.tail.data(), buffers.tail.size());
         }
 
-        a_texture->resourceStream = &standIn;
-        original(a_manager, a_texture);
-        a_texture->resourceStream = real;
+        struct RestoreStream {
+            RE::NiSourceTexture* texture;
+            Stream* real;
+            ~RestoreStream() { texture->resourceStream = real; }
+        };
+        {
+            a_texture->resourceStream = &standIn;
+            const RestoreStream restore{a_texture, real};
+            original(a_manager, a_texture);
+        }
 
         bool loadedSmall = reduced.has_value();
-        if (loadedSmall && !(a_texture->rendererTexture && a_texture->rendererTexture->texture)) {
-            // The game could not make a texture of what it was shown: give it the file.
-            Add(&Totals::failed, 1);
-            loadedSmall = false;
-            original(a_manager, a_texture);
+        if (loadedSmall) {
+            auto* madeTex = a_texture->rendererTexture ? reinterpret_cast<ID3D11Texture2D*>(a_texture->rendererTexture->texture) : nullptr;
+            bool bad = !madeTex;
+            if (!bad && !g_downscalerInstalled && reduced->plan.width >= 64 && reduced->plan.height >= 64) {
+                D3D11_TEXTURE2D_DESC made{};
+                madeTex->GetDesc(&made);
+                // Some game paths substitute a tiny placeholder texture on DDS decode error instead of leaving it null.
+                if (made.Width < 16 && made.Height < 16) bad = true;
+            }
+            if (bad) {
+                // The game could not make a texture of what it was shown: give it the file.
+                Add(&Totals::failed, 1);
+                loadedSmall = false;
+                original(a_manager, a_texture);
+            }
         }
 #ifdef FASTER_TEXTURES_BENCH
         LogGrassTexture(a_texture, real, source, loadedSmall, why);
@@ -1089,7 +1374,7 @@ namespace {
             try {
                 std::uint32_t downscalerSkip = 0;
                 if (const auto rules = g_downscaler.load(std::memory_order_acquire)) {
-                    const auto name = DownscalerName(a_texture, real);
+                    const auto name = DownscalerName(a_texture, real, reduced->embeddedName);
                     downscalerSkip = DownscalerRules::Skip(DownscalerRules::LimitFor(*rules, name), file.width, file.height, file.mips, DownscalerRules::BlockCompressed(file.format));
                     // What the game made of the small version, after Texture Downscaler cut it too: when the full texture at its
                     // size is no larger, there is nothing more to fetch.
@@ -1102,8 +1387,8 @@ namespace {
                 }
                 const auto sharing = g_sharing.load(std::memory_order_acquire);
                 // What a loading screen shows stays here: Skyrim Performance Solution would bring it back at its own pace.
-                if (!shown && (sharing == Sharing::kProbing || sharing == Sharing::kConfirmed) && SpsCanManage(a_texture)) HandToSps(a_texture, real, file, fileBytes);
-                else Track(a_texture, real, file, fileBytes, downscalerSkip, shown);
+                if (!shown && (sharing == Sharing::kProbing || sharing == Sharing::kConfirmed) && SpsCanManage(a_texture)) HandToSps(a_texture, real, reduced->compressed, file, fileBytes);
+                else Track(a_texture, real, reduced->compressed, file, fileBytes, downscalerSkip, shown);
             } catch (const std::exception&) {
                 Add(&Totals::failed, 1);  // stays small, nothing worse
             }
@@ -1141,22 +1426,7 @@ namespace {
     std::atomic<Destructor_t> g_originalDestructor{nullptr};
 
     void* Hook_Destructor(RE::NiSourceTexture* a_texture, std::uint32_t a_flags) {
-        if (g_pending.load(std::memory_order_acquire) != 0 || g_handedCount.load(std::memory_order_acquire) != 0 || g_handedWatchCount.load(std::memory_order_acquire) != 0) {
-            std::scoped_lock lock(g_lock);
-            if (const auto it = g_records.find(a_texture); it != g_records.end()) {
-                const auto record = it->second;
-                record->dead = true;
-                FinishLocked(record);
-            }
-            if (g_handedWatch.erase(a_texture) != 0) g_handedWatchCount.store(static_cast<std::uint32_t>(g_handedWatch.size()), std::memory_order_release);
-            if (const auto it = g_handed.find(a_texture); it != g_handed.end()) {
-                Release(it->second->stream);
-                it->second->heldTexture.Reset();
-                it->second->heldView.Reset();
-                g_handed.erase(it);
-                g_handedCount.store(static_cast<std::uint32_t>(g_handed.size()), std::memory_order_release);
-            }
-        }
+        RetireExisting(a_texture);
         return g_originalDestructor.load(std::memory_order_acquire)(a_texture, a_flags);
     }
 
@@ -1185,9 +1455,16 @@ namespace {
         // The material writes all its textures at once: Community Shaders' landscape material has up to 28.
         std::array<RE::NiSourceTexture*, 64> textures{};
         const auto count = std::min<std::uint32_t>(static_cast<RE::BSLightingShaderMaterialBase*>(base)->GetTextures(textures.data()), 64);
+        // Single producer (render thread): write slots first, then publish the batch with one release store.
+        const auto head = g_drawnHead.load(std::memory_order_relaxed);
+        std::uint32_t written = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
-            if (textures[i]) g_drawn[g_drawnHead.fetch_add(1, std::memory_order_relaxed) & (kDrawnSlots - 1)].store(textures[i], std::memory_order_relaxed);
+            if (textures[i]) {
+                g_drawn[(head + written) & (kDrawnSlots - 1)].store(textures[i], std::memory_order_relaxed);
+                ++written;
+            }
         }
+        if (written != 0) g_drawnHead.store(head + written, std::memory_order_release);
     }
 
     // ── The worker ───────────────────────────────────────────────────────────
@@ -1195,7 +1472,7 @@ namespace {
     void MoveDrawnForward() {
         std::scoped_lock lock(g_lock);
         static std::uint32_t tail = 0;
-        const auto head = g_drawnHead.load(std::memory_order_relaxed);
+        const auto head = g_drawnHead.load(std::memory_order_acquire);
         if (head - tail > kDrawnSlots) tail = head - kDrawnSlots;
         for (; tail != head; ++tail) {
             const auto it = g_records.find(g_drawn[tail & (kDrawnSlots - 1)].load(std::memory_order_relaxed));
@@ -1228,8 +1505,12 @@ namespace {
     ID3D11Device* Device() { return reinterpret_cast<ID3D11Device*>(RE::BSGraphics::Renderer::GetDevice()); }
 
     void GiveUp(const RecordPtr& a_record) {
-        std::scoped_lock lock(g_lock);
-        if (!a_record->dead) FinishLocked(a_record);
+        Extracted extracted;
+        {
+            std::scoped_lock lock(g_lock);
+            if (!a_record->dead) FinishLocked(a_record, extracted);
+        }
+        ReleaseExtracted(extracted);
     }
 
     // An archive entry is decoded here from the archive itself: a clone of the game's
@@ -1239,21 +1520,26 @@ namespace {
     // Anything else (loose files, stored entries) is read through a clone, in one
     // read.
     bool ReadWhole(const Record& a_record, std::vector<std::byte>& a_data) {
-        std::unique_lock lock(g_lock);
-        if (a_record.dead || !a_record.stream) return false;
-        if (SourceOf(a_record.stream) == kCompressed) {
-            const auto start = StartOf(a_record.stream);
-            const auto stored = a_record.stream->totalSize;
-            lock.unlock();
-            const auto* index = g_index.load(std::memory_order_acquire);
-            const auto entry = index ? ArchiveTail::Locate(*index, start, stored, g_unindexedReach.load(std::memory_order_acquire)) : std::nullopt;
-            const auto head = entry ? ArchiveTail::ReadHead(*entry) : std::nullopt;
-            if (!head || head->original != a_record.fileBytes) return false;
-            a_data.resize(a_record.fileBytes);
-            return ArchiveTail::ReadEntry(*entry, *head, reinterpret_cast<std::uint8_t*>(a_data.data()));
+        CompressedSource compressed{};
+        Stream* stream = nullptr;
+        {
+            std::scoped_lock lock(g_lock);
+            if (a_record.dead) return false;
+            compressed = a_record.compressed;
+            if (!compressed.handle) {
+                if (!a_record.stream) return false;
+                stream = a_record.stream;
+                AddRef(stream);
+            }
         }
-        auto* clone = CloneOf(a_record.stream);
-        lock.unlock();
+        if (compressed.handle) {
+            if (a_record.fileBytes > (std::numeric_limits<std::uint32_t>::max)()) return false;
+            a_data.resize(a_record.fileBytes);
+            return ArchiveTail::ReadEntry(compressed.handle, compressed.frameOffset, compressed.frameBytes, static_cast<std::uint32_t>(a_record.fileBytes),
+                                          reinterpret_cast<std::uint8_t*>(a_data.data()));
+        }
+        auto* clone = CloneOf(stream);
+        Release(stream);
         if (!clone) return false;
         bool ok = false;
         if (Open(clone) == ErrorCode::kNone && clone->totalSize == a_record.fileBytes) {
@@ -1269,7 +1555,7 @@ namespace {
     // limit: CreateTexture2D1 is another entry of the same device that it leaves alone (checked in downscaler_bypass_tests).
     // Where the device offers no ID3D11Device3, as some wrappers may not, its hook gets the texture already at its size and
     // can only cut it further.
-    ComPtr<ID3D11Device3> g_device3;
+    auto& g_device3 = *new ComPtr<ID3D11Device3>();
 
     HRESULT CreateFull(const D3D11_TEXTURE2D_DESC& a_desc, const D3D11_SUBRESOURCE_DATA* a_data, ID3D11Texture2D** a_out) {
         if (g_downscalerInstalled && g_device3) {
@@ -1293,7 +1579,7 @@ namespace {
         return Device()->CreateTexture2D(&a_desc, a_data, a_out);
     }
 
-    void Upgrade(const RecordPtr& a_record, std::vector<std::byte>& a_data) {
+    void Upgrade(const RecordPtr& a_record, std::vector<std::byte>& a_data, WorkerStateScope& a_state) {
         const auto readStarted = Qpc();
         if (!ReadWhole(*a_record, a_data)) {
             SKSE::log::warn("[stream] a texture's file could not be read back; it stays small");
@@ -1311,17 +1597,24 @@ namespace {
 
         D3D11_TEXTURE2D_DESC textureDesc{};
         D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+        Extracted extracted;
+        bool aborted = false;
         {
             std::scoped_lock lock(g_lock);
             if (a_record->dead) return;
             const auto* current = a_record->owner->rendererTexture;
             if (!current || reinterpret_cast<ID3D11Texture2D*>(current->texture) != a_record->expectedTexture ||
                 reinterpret_cast<ID3D11ShaderResourceView*>(current->resourceView) != a_record->expectedView) {
-                FinishLocked(a_record);
-                return;
+                FinishLocked(a_record, extracted);
+                aborted = true;
+            } else {
+                a_record->expectedTexture->GetDesc(&textureDesc);
+                a_record->expectedView->GetDesc(&viewDesc);
             }
-            a_record->expectedTexture->GetDesc(&textureDesc);
-            a_record->expectedView->GetDesc(&viewDesc);
+        }
+        if (aborted) {
+            ReleaseExtracted(extracted);
+            return;
         }
         if (viewDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return GiveUp(a_record);
         // The file's bytes go to the graphics card as they are, which is only right in the format the game gave them.
@@ -1329,24 +1622,39 @@ namespace {
             SKSE::log::warn("[stream] the game made format {} of a texture whose file has format {}; it stays small", static_cast<std::uint32_t>(textureDesc.Format), expected.format);
             return GiveUp(a_record);
         }
+        const auto smallWidth = static_cast<std::uint16_t>(textureDesc.Width);
+        const auto smallHeight = static_cast<std::uint16_t>(textureDesc.Height);
+        const auto smallMips = static_cast<std::uint8_t>(textureDesc.MipLevels);
         const auto skip = std::min(a_record->downscalerSkip, expected.mips - 1);
-        textureDesc.Width = expected.width >> skip;
-        textureDesc.Height = expected.height >> skip;
+        textureDesc.Width = std::max(expected.width >> skip, 1u);
+        textureDesc.Height = std::max(expected.height >> skip, 1u);
         textureDesc.MipLevels = expected.mips - skip;
         viewDesc.Texture2D.MostDetailedMip = 0;
         viewDesc.Texture2D.MipLevels = static_cast<UINT>(-1);
 
         {
             std::scoped_lock creditLock(g_creditLock);
-            WaitForUploadRoom(a_record->fileBytes);
+            WaitForUploadRoom(a_record->fileBytes, a_state);
         }
-        g_workerDoing.store(WorkerDoing::kCreating, std::memory_order_relaxed);
+        if (g_presentLost.load(std::memory_order_acquire)) return GiveUp(a_record);
+        a_state.Set(&g_workersCreating);
         const auto creationStarted = Qpc();
         Ready ready;
         ready.record = a_record;
-        const auto mips = MipTail::MipsOf(expected);
-        std::vector<D3D11_SUBRESOURCE_DATA> initial(mips.size() - skip);
-        for (std::size_t i = 0; i < initial.size(); ++i) {
+        ready.smallWidth = smallWidth;
+        ready.smallHeight = smallHeight;
+        ready.smallMips = smallMips;
+        ready.fullWidth = static_cast<std::uint16_t>(textureDesc.Width);
+        ready.fullHeight = static_cast<std::uint16_t>(textureDesc.Height);
+        ready.fullMips = static_cast<std::uint8_t>(textureDesc.MipLevels);
+        constexpr std::size_t kMaxMips = 16;
+        if (expected.mips == 0 || expected.mips > kMaxMips || skip >= expected.mips) return GiveUp(a_record);
+        std::array<MipTail::Mip, kMaxMips> mips{};
+        const auto mipCount = MipTail::FillMips(expected, mips);
+        if (mipCount <= skip) return GiveUp(a_record);
+        std::array<D3D11_SUBRESOURCE_DATA, kMaxMips> initial{};
+        const std::size_t subresources = mipCount - skip;
+        for (std::size_t i = 0; i < subresources; ++i) {
             const auto& mip = mips[i + skip];
             initial[i].pSysMem = a_data.data() + mip.offset;
             initial[i].SysMemPitch = mip.rowPitch;
@@ -1366,11 +1674,27 @@ namespace {
         g_frameCreations.fetch_add(1, std::memory_order_relaxed);
         g_frameCreatedBytes.fetch_add(a_record->fileBytes, std::memory_order_relaxed);
         if (creationTicks > g_frameLongestCreation.load(std::memory_order_relaxed)) g_frameLongestCreation.store(creationTicks, std::memory_order_relaxed);
-        std::scoped_lock lock(g_lock);
-        if (!a_record->dead) g_ready.push_back(std::move(ready));
+        {
+            std::scoped_lock lock(g_lock);
+            if (!a_record->dead) {
+                g_ready.push_back(std::move(ready));
+                return;
+            }
+        }
+        // Record died while creating: ready's COM refs release here outside g_lock.
     }
 
-    void FreeDone();
+    constexpr std::size_t kSlot_Present = 8;
+    constexpr std::size_t kSlot_SetupGeometry = 6;
+    constexpr std::size_t kSwapsPerPresent = 32;
+    constexpr std::size_t kMaxReady = kSwapsPerPresent * 2;
+
+#ifdef FASTER_TEXTURES_BENCH
+    std::atomic<bool> g_holdSwaps{false}, g_shotWanted{false};
+    bool SwapsHeld() { return g_holdSwaps.load(std::memory_order_relaxed); }
+#else
+    constexpr bool SwapsHeld() { return false; }
+#endif
 
     void Worker(std::uint32_t a_workerIndex) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1378,15 +1702,31 @@ namespace {
         for (;;) {
             {
                 std::unique_lock lock(g_lock);
-                g_wake.wait_for(lock, 20ms, [] { return !g_waiting.empty() || !g_drawnFirst.empty() || !g_shownFirst.empty(); });
+                const auto readyToWork = [&] {
+                    if (g_presentLost.load(std::memory_order_acquire)) return true;
+                    if (g_hasDone.load(std::memory_order_acquire)) return true;
+                    if (g_hitchRead.load(std::memory_order_relaxed) != g_hitchWrite.load(std::memory_order_acquire)) return true;
+                    if (!SwapsHeld() && g_ready.size() >= kMaxReady) return false;
+                    if (!g_shownFirst.empty()) return true;
+                    if (!g_loading.load(std::memory_order_acquire) && (!g_drawnFirst.empty() || !g_waiting.empty())) return true;
+                    return false;
+                };
+                g_wake.wait_for(lock, 250ms, readyToWork);
             }
             FreeDone();
+            FlushHitches();
             MoveDrawnForward();
             if (a_workerIndex == 0) CheckSharing();
-            // Nothing can swap them in once Present is lost.
+            // Nothing can swap them in once Present is lost: exit the worker cleanly.
             if (g_presentLost.load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(20ms);
-                continue;
+                FreeDone();
+                FlushHitches();
+                return;
+            }
+            // Cap in-flight ready textures when Present is paused (e.g. minimised) so VRAM does not grow unboundedly.
+            {
+                std::scoped_lock lock(g_lock);
+                if (!SwapsHeld() && g_ready.size() >= kMaxReady) continue;
             }
             // Loading screens wait for their textures, not for these: only what the loading screen itself shows is fetched now.
             const bool loading = g_loading.load(std::memory_order_acquire);
@@ -1394,11 +1734,8 @@ namespace {
             auto record = NextRecord(loading);
             if (!record) {
                 const auto left = g_activeWorkers.fetch_sub(1, std::memory_order_acq_rel) - 1;
-                std::vector<std::byte>().swap(data);  // nothing to read for now: no reason to keep the memory
-                if (loading) {
-                    std::this_thread::sleep_for(20ms);
-                    continue;
-                }
+                if (data.capacity() > (4u << 20) && (!loading || data.capacity() > (16u << 20))) std::vector<std::byte>().swap(data);
+                if (loading) continue;
                 if (left == 0 && g_pending.load(std::memory_order_relaxed) == 0) {
                     if (const auto since = g_restoreStarted.exchange(0, std::memory_order_acq_rel)) {
                         const auto rBytes = g_upgradeReadBytes.exchange(0, std::memory_order_relaxed);
@@ -1411,43 +1748,22 @@ namespace {
                 }
                 continue;
             }
-            g_workerDoing.store(WorkerDoing::kReading, std::memory_order_relaxed);
-            try {
-                Upgrade(record, data);
-            } catch (const std::exception& error) {
-                SKSE::log::warn("[stream] {} while fetching a full texture; it stays small", error.what());
-                GiveUp(record);
-                std::vector<std::byte>().swap(data);
+            {
+                WorkerStateScope state;
+                state.Set(&g_workersReading);
+                try {
+                    Upgrade(record, data, state);
+                } catch (const std::exception& error) {
+                    SKSE::log::warn("[stream] {} while fetching a full texture; it stays small", error.what());
+                    GiveUp(record);
+                    std::vector<std::byte>().swap(data);
+                }
             }
-            g_workerDoing.store(WorkerDoing::kNothing, std::memory_order_relaxed);
             g_activeWorkers.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 
     // ── Present ──────────────────────────────────────────────────────────────
-
-    struct Retired {
-        ComPtr<ID3D11Texture2D> texture;
-        ComPtr<ID3D11ShaderResourceView> view;
-        ComPtr<ID3D11Query> completion;
-    };
-    std::deque<Retired> g_retired;
-    // What the graphics card is done with. A worker frees it: on the render thread that waited behind whatever texture a
-    // worker was creating, 17 to 23 ms in the frames logged.
-    std::mutex g_doneLock;
-    std::vector<Retired> g_done;
-
-    void FreeDone() {
-        std::vector<Retired> done;
-        {
-            std::scoped_lock lock(g_doneLock);
-            done.swap(g_done);
-        }
-    }
-
-    constexpr std::size_t kSlot_Present = 8;
-    constexpr std::size_t kSlot_SetupGeometry = 6;
-    constexpr std::size_t kSwapsPerPresent = 32;
 
     using Present_t = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
     std::atomic<Present_t> g_originalPresent{nullptr};
@@ -1486,12 +1802,9 @@ namespace {
 #ifdef FASTER_TEXTURES_BENCH
     // Bench only, with [Streamer] TestGrassShots: full versions wait until the first shots are taken, and the frame about to
     // be shown is saved when one is wanted.
-    std::atomic<bool> g_holdSwaps{false}, g_shotWanted{false};
     std::mutex g_shotLock;
     std::condition_variable g_shotDone;
     std::filesystem::path g_shotPath;  // under g_shotLock: where the next frame goes, cleared once it is saved
-
-    bool SwapsHeld() { return g_holdSwaps.load(std::memory_order_relaxed); }
 
     // A 24-bit BMP, top row first, of an 8-bit or 10-bit back buffer.
     bool SaveFrame(IDXGISwapChain* a_swapChain, const std::filesystem::path& a_path) {
@@ -1570,32 +1883,44 @@ namespace {
         }
         g_shotDone.notify_all();
     }
-#else
-    constexpr bool SwapsHeld() { return false; }
 #endif
 
     void SwapIn(Ready& a_ready) {
         const auto& record = a_ready.record;
-        std::scoped_lock lock(g_lock);
-        if (record->dead) return;
-        auto* target = record->owner->rendererTexture;
-        // Replaced by something else since it loaded: not ours to overwrite.
-        if (!target || reinterpret_cast<ID3D11Texture2D*>(target->texture) != record->expectedTexture ||
-            reinterpret_cast<ID3D11ShaderResourceView*>(target->resourceView) != record->expectedView) {
-            FinishLocked(record);
-            return;
+        Extracted extracted;
+        {
+            std::scoped_lock lock(g_lock);
+            if (record->dead) return;
+            auto* target = record->owner->rendererTexture;
+            // Replaced by something else since it loaded: not ours to overwrite.
+            if (!target || reinterpret_cast<ID3D11Texture2D*>(target->texture) != record->expectedTexture ||
+                reinterpret_cast<ID3D11ShaderResourceView*>(target->resourceView) != record->expectedView) {
+                FinishLocked(record, extracted);
+            } else {
+                Retired retired;
+                retired.completion = std::move(a_ready.completion);
+                Context()->End(retired.completion.Get());
+                retired.texture.Attach(record->expectedTexture);
+                retired.view.Attach(record->expectedView);
+                g_retired.push_back(std::move(retired));
+                ForgetBound(record->expectedView);
+                if (g_loading.load(std::memory_order_relaxed)) g_swapsOnScreen.fetch_add(1, std::memory_order_relaxed);
+                target->texture = reinterpret_cast<decltype(target->texture)>(a_ready.texture.Detach());
+                target->resourceView = reinterpret_cast<decltype(target->resourceView)>(a_ready.view.Detach());
+                // Keep BSGraphics::Texture's cached dimensions and mip count in sync; self-check against the small texture's
+                // values so whichever width/height order the runtime uses is updated accurately.
+                if (target->height == a_ready.smallHeight && target->width == a_ready.smallWidth) {
+                    target->height = a_ready.fullHeight;
+                    target->width = a_ready.fullWidth;
+                } else if (target->height == a_ready.smallWidth && target->width == a_ready.smallHeight) {
+                    target->height = a_ready.fullWidth;
+                    target->width = a_ready.fullHeight;
+                }
+                if (target->mips == a_ready.smallMips) target->mips = a_ready.fullMips;
+                FinishLocked(record, extracted);
+            }
         }
-        Retired retired;
-        retired.completion = std::move(a_ready.completion);
-        Context()->End(retired.completion.Get());
-        retired.texture.Attach(record->expectedTexture);
-        retired.view.Attach(record->expectedView);
-        g_retired.push_back(std::move(retired));
-        ForgetBound(record->expectedView);
-        if (g_loading.load(std::memory_order_relaxed)) g_swapsOnScreen.fetch_add(1, std::memory_order_relaxed);
-        target->texture = reinterpret_cast<decltype(target->texture)>(a_ready.texture.Detach());
-        target->resourceView = reinterpret_cast<decltype(target->resourceView)>(a_ready.view.Detach());
-        FinishLocked(record);
+        DeferExtractedCom(extracted);
     }
 
     HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* a_swapChain, UINT a_interval, UINT a_flags) {
@@ -1615,54 +1940,61 @@ namespace {
         g_renderThread.store(rtid, std::memory_order_relaxed);
 #ifdef FASTER_TEXTURES_BENCH
         LoadProfiler::NoteRenderThread(rtid);
+        if (g_logHandedWanted.exchange(false, std::memory_order_acq_rel)) LogHanded();
 #endif
         const auto presented = Qpc();
         const auto lastPresent = g_lastPresent.exchange(presented, std::memory_order_relaxed);
-        const auto workerDoing = g_workerDoing.load(std::memory_order_relaxed);
+        const auto workerDoing = CurrentWorkerDoing();
         const auto frameCreations = g_frameCreations.exchange(0, std::memory_order_relaxed);
         const auto frameCreatedBytes = g_frameCreatedBytes.exchange(0, std::memory_order_relaxed);
         const auto frameLongestCreation = g_frameLongestCreation.exchange(0, std::memory_order_relaxed);
+        bool wakeWorker = false;
         if (const auto from = g_framesFrom.load(std::memory_order_relaxed); from != 0 && lastPresent >= from) {
             const auto ticks = presented - lastPresent;
             const auto seconds = QpcSeconds(ticks);
             const auto since = QpcSeconds(presented - from);
             (since < kEarlyFrameSeconds ? g_framesEarly : g_framesLater).Count(static_cast<std::uint64_t>(ticks), seconds);
             if (seconds > 0.033 && g_hitchLines.fetch_add(1, std::memory_order_relaxed) < kHitchLinesPerScreen) {
-                static constexpr std::array<const char*, 4> kDoing{"idle", "reading", "waiting for room", "creating"};
-                SKSE::log::info("[hitch] {:.1f} ms, {:.2f} s after the loading screen: this plugin {:.1f} ms, Present {:.1f} ms; {} full textures created ({:.0f} MiB), longest {:.1f} ms, worker {}; {} swapped and {} released the frame before", 1000.0 * seconds, since,
-                                1000.0 * QpcSeconds(g_lastHookTicks.load(std::memory_order_relaxed)), 1000.0 * QpcSeconds(g_lastPresentCallTicks.load(std::memory_order_relaxed)), frameCreations, MiB(frameCreatedBytes),
-                                1000.0 * QpcSeconds(static_cast<std::int64_t>(frameLongestCreation)), kDoing[static_cast<std::size_t>(workerDoing)], g_lastFrameSwaps.load(std::memory_order_relaxed), g_lastFrameReleases.load(std::memory_order_relaxed));
+                PushHitch({seconds, since, g_lastHookTicks.load(std::memory_order_relaxed), g_lastPresentCallTicks.load(std::memory_order_relaxed),
+                           frameCreations, frameCreatedBytes, frameLongestCreation, g_lastFrameSwaps.load(std::memory_order_relaxed),
+                           g_lastFrameReleases.load(std::memory_order_relaxed), workerDoing});
+                wakeWorker = true;
             }
         }
         if (lastPresent != 0) {
             const auto from = g_framesFrom.load(std::memory_order_relaxed);
             RefillUploadCredit(presented - lastPresent, from != 0 ? presented - from : 0);
         }
-        std::deque<Ready> ready;
+        std::array<Ready, kSwapsPerPresent> ready;
+        std::size_t readyCount = 0;
         {
             std::scoped_lock lock(g_lock);
-            for (std::size_t i = 0; i < kSwapsPerPresent && !g_ready.empty() && !SwapsHeld(); ++i) {
-                ready.push_back(std::move(g_ready.front()));
+            const bool wasFull = g_ready.size() >= kMaxReady;
+            for (; readyCount < kSwapsPerPresent && !g_ready.empty() && !SwapsHeld(); ++readyCount) {
+                ready[readyCount] = std::move(g_ready.front());
                 g_ready.pop_front();
             }
+            if (wasFull && readyCount != 0) wakeWorker = true;
         }
-        if (!ready.empty()) {
+        if (readyCount != 0) {
             const auto swapStarted = Qpc();
-            for (auto& item : ready) SwapIn(item);
+            for (std::size_t i = 0; i < readyCount; ++i) SwapIn(ready[i]);
             // What was not swapped in after all (its texture went away meanwhile) is a worker's to free as well.
             std::unique_lock done(g_doneLock, std::defer_lock);
-            for (auto& item : ready) {
-                if (!item.texture) continue;
+            for (std::size_t i = 0; i < readyCount; ++i) {
+                if (!ready[i].texture) continue;
                 if (!done.owns_lock()) done.lock();
-                g_done.push_back({std::move(item.texture), std::move(item.view), std::move(item.completion)});
+                g_done.push_back({std::move(ready[i].texture), std::move(ready[i].view), std::move(ready[i].completion)});
+                g_hasDone.store(true, std::memory_order_release);
+                wakeWorker = true;
             }
             if (done.owns_lock()) done.unlock();
             const auto ticks = static_cast<std::uint64_t>(Qpc() - swapStarted);
-            g_swaps.fetch_add(ready.size(), std::memory_order_relaxed);
+            g_swaps.fetch_add(readyCount, std::memory_order_relaxed);
             g_swapTicks.fetch_add(ticks, std::memory_order_relaxed);
             if (ticks > g_worstSwapTicks.load(std::memory_order_relaxed)) g_worstSwapTicks.store(ticks, std::memory_order_relaxed);
         }
-        g_lastFrameSwaps.store(static_cast<std::uint32_t>(ready.size()), std::memory_order_relaxed);
+        g_lastFrameSwaps.store(static_cast<std::uint32_t>(readyCount), std::memory_order_relaxed);
 
         // Only asked here whether the graphics card is done with them, a few each frame; a worker frees them.
         std::uint32_t released = 0;
@@ -1674,6 +2006,8 @@ namespace {
                 if (!done.owns_lock()) done.lock();
                 g_done.push_back(std::move(g_retired.front()));
                 g_retired.pop_front();
+                g_hasDone.store(true, std::memory_order_release);
+                wakeWorker = true;
                 ++released;
             }
             if (released != 0) {
@@ -1684,6 +2018,7 @@ namespace {
             }
         }
         g_lastFrameReleases.store(released, std::memory_order_relaxed);
+        if (wakeWorker) g_wake.notify_one();
 
 #ifdef FASTER_TEXTURES_BENCH
         {
@@ -1747,6 +2082,7 @@ namespace {
     }
 
     void LogFrames() {
+        FlushHitches();
         const auto describe = [](const FrameFigures& a_figures) {
             const auto frames = a_figures.frames.load(std::memory_order_relaxed);
             return std::format("{} frames, average {:.1f} ms, worst {:.1f} ms, over 33 ms {}, over 50 ms {}, over 100 ms {}", frames,
@@ -1962,10 +2298,17 @@ namespace {
     std::atomic<std::shared_ptr<const std::string>> g_cacheFolderInUse;  // for the menu's status line
 
     std::mutex g_choicesLock;
+    std::condition_variable g_choicesWake;
     struct PendingChoices {
         std::optional<bool> onLoadingScreens, duringPlay;
         std::optional<Streamer::CacheChoice> cache;
     } g_pendingChoices;  // under g_choicesLock
+    Streamer::CacheChoice g_savedCacheChoice{};  // under g_choicesLock: read by SMF on the render thread without disk I/O
+    std::atomic<std::uint32_t> g_cacheChoiceRevision{0};
+    FileStamp g_pluginIniStamp{}, g_mcmIniStamp{};  // under g_choicesLock
+    bool g_choicesStampsValid = false;
+    std::chrono::steady_clock::time_point g_writeDue{}, g_reloadDue{};  // under g_choicesLock
+    bool g_writePending = false, g_reloadPending = false;               // under g_choicesLock
 
     void WriteChoicesLocked() {
         auto& pending = g_pendingChoices;
@@ -1988,16 +2331,69 @@ namespace {
             return;  // kept pending: the next change or loading screen tries again
         }
         pending = {};
+        g_mcmIniStamp = StatFile(kChoicesFile);
+    }
+
+    void ReadSmallFirstChoices();
+
+    void EnsureChoicesThread() {
+        static std::once_flag started;
+        std::call_once(started, [] {
+            std::thread([] {
+                std::unique_lock lock(g_choicesLock);
+                for (;;) {
+                    const auto now = std::chrono::steady_clock::now();
+                    auto next = (std::chrono::steady_clock::time_point::max)();
+                    if (g_writePending) next = std::min(next, g_writeDue);
+                    if (g_reloadPending) next = std::min(next, g_reloadDue);
+                    if (next == (std::chrono::steady_clock::time_point::max)()) {
+                        g_choicesWake.wait(lock, [] { return g_writePending || g_reloadPending; });
+                        continue;
+                    }
+                    if (now < next) {
+                        g_choicesWake.wait_until(lock, next);
+                        continue;
+                    }
+                    const bool doWrite = g_writePending && now >= g_writeDue;
+                    const bool doReload = g_reloadPending && now >= g_reloadDue;
+                    if (doWrite) g_writePending = false;
+                    if (doReload) g_reloadPending = false;
+                    try {
+                        if (doWrite) WriteChoicesLocked();
+                    } catch (...) {
+                    }
+                    if (doReload) {
+                        lock.unlock();
+                        try {
+                            ReadSmallFirstChoices();
+                            ReadDownscalerRules();
+                        } catch (...) {
+                        }
+                        lock.lock();
+                    }
+                }
+            }).detach();
+        });
     }
 
     void SaveChoicesLater() {
-        std::thread([] {
-            try {
-                std::scoped_lock lock(g_choicesLock);
-                WriteChoicesLocked();
-            } catch (...) {
-            }
-        }).detach();
+        {
+            std::scoped_lock lock(g_choicesLock);
+            g_writePending = true;
+            g_writeDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        }
+        EnsureChoicesThread();
+        g_choicesWake.notify_one();
+    }
+
+    void ReloadChoicesLater() {
+        {
+            std::scoped_lock lock(g_choicesLock);
+            g_reloadPending = true;
+            g_reloadDue = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        }
+        EnsureChoicesThread();
+        g_choicesWake.notify_one();
     }
 
     // Read again at each loading screen and after the menu that holds the MCM closes, so a change needs no restart. MCM Helper writes only what the
@@ -2005,13 +2401,38 @@ namespace {
     void ReadSmallFirstChoices() {
         std::scoped_lock choices(g_choicesLock);
         WriteChoicesLocked();
+        const auto pluginStamp = StatFile("Data/SKSE/Plugins/FasterTextures.ini");
+        const auto mcmStamp = StatFile(kChoicesFile);
+        if (g_choicesStampsValid && pluginStamp == g_pluginIniStamp && mcmStamp == g_mcmIniStamp) return;
+        g_pluginIniStamp = pluginStamp;
+        g_mcmIniStamp = mcmStamp;
+        g_choicesStampsValid = true;
+
         bool onLoadingScreens = true, duringPlay = true;
-        for (const char* file : {"Data/SKSE/Plugins/FasterTextures.ini", "Data/MCM/Settings/FasterTextures.ini"}) {
-            CSimpleIniA ini;
-            ini.SetUnicode();
-            if (ini.LoadFile(file) < 0) continue;
-            onLoadingScreens = ini.GetBoolValue("Streamer", "bSmallOnLoadingScreens", onLoadingScreens);
-            duringPlay = ini.GetBoolValue("Streamer", "bSmallDuringPlay", duringPlay);
+        CSimpleIniA pluginIni, mcmIni;
+        pluginIni.SetUnicode();
+        mcmIni.SetUnicode();
+        const bool hasPlugin = pluginIni.LoadFile("Data/SKSE/Plugins/FasterTextures.ini") >= 0;
+        const bool hasMcm = mcmIni.LoadFile(kChoicesFile) >= 0;
+        if (hasPlugin) {
+            onLoadingScreens = pluginIni.GetBoolValue("Streamer", "bSmallOnLoadingScreens", onLoadingScreens);
+            duringPlay = pluginIni.GetBoolValue("Streamer", "bSmallDuringPlay", duringPlay);
+        }
+        if (hasMcm) {
+            onLoadingScreens = mcmIni.GetBoolValue("Streamer", "bSmallOnLoadingScreens", onLoadingScreens);
+            duringPlay = mcmIni.GetBoolValue("Streamer", "bSmallDuringPlay", duringPlay);
+        }
+        Streamer::CacheChoice choice;
+        if (const auto location = hasMcm ? mcmIni.GetLongValue("Streamer", "iCacheLocation", -1) : -1; location >= 0) {
+            choice.location = static_cast<int>(std::min<long>(location, 2));
+            choice.folder = mcmIni.GetValue("Streamer", "sCacheFolder", "");
+        } else {
+            choice.folder = hasPlugin ? pluginIni.GetValue("Streamer", "CacheFolder", "") : "";
+            choice.location = choice.folder.empty() ? 0 : 2;
+        }
+        if (!g_pendingChoices.cache && (choice.location != g_savedCacheChoice.location || choice.folder != g_savedCacheChoice.folder)) {
+            g_savedCacheChoice = std::move(choice);
+            g_cacheChoiceRevision.fetch_add(1, std::memory_order_release);
         }
         if (g_smallOnLoadingScreens.exchange(onLoadingScreens, std::memory_order_relaxed) != onLoadingScreens)
             SKSE::log::info("[stream] loading screens now load textures {}", onLoadingScreens ? "small first" : "whole");
@@ -2024,14 +2445,7 @@ namespace {
         RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
             if (a_event && !a_event->opening && a_event->menuName == RE::JournalMenu::MENU_NAME) {
                 // The MCM lives in this menu, and MCM Helper may write its file just after it closes.
-                std::thread([] {
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
-                    try {
-                        ReadSmallFirstChoices();
-                        ReadDownscalerRules();
-                    } catch (...) {
-                    }
-                }).detach();
+                ReloadChoicesLater();
                 return RE::BSEventNotifyControl::kContinue;
             }
             if (!a_event || a_event->menuName != RE::LoadingMenu::MENU_NAME) return RE::BSEventNotifyControl::kContinue;
@@ -2039,7 +2453,9 @@ namespace {
             if (a_event->opening) {
                 // What loaded since the last loading screen happened during play: stutter, if anywhere.
                 LogLine("play", QpcSeconds(now - g_screenStarted.load(std::memory_order_relaxed)), g_screen);
-                LogHanded();
+#ifdef FASTER_TEXTURES_BENCH
+                g_logHandedWanted.store(true, std::memory_order_release);
+#endif
                 g_framesFrom.store(0, std::memory_order_relaxed);
                 LogFrames();
 #ifdef FASTER_TEXTURES_BENCH
@@ -2056,9 +2472,10 @@ namespace {
 #endif
             } else if (g_loading.exchange(false, std::memory_order_acq_rel)) {
                 const auto loadSeconds = QpcSeconds(now - g_loadStarted.load(std::memory_order_relaxed));
+                const auto pending = g_pending.load(std::memory_order_relaxed);
                 LogLine("load", loadSeconds, g_screen);
                 SKSE::log::info("[load]   on {} threads, {} full textures still to come, {} arrived while it was up", g_threadsThisScreen.load(std::memory_order_relaxed),
-                                g_pending.load(std::memory_order_relaxed), g_swapsOnScreen.load(std::memory_order_relaxed));
+                                pending, g_swapsOnScreen.load(std::memory_order_relaxed));
 #ifdef FASTER_TEXTURES_BENCH
                 SKSE::log::info("[bench] so far: grass textures created {}, loose files {}", g_grassSeen.load(), g_looseSeen.load());
                 LoadProfiler::OnScreenEnd(loadSeconds);
@@ -2072,10 +2489,11 @@ namespace {
                     std::call_once(shooting, [] { std::thread(GrassShotsThread).detach(); });
                 }
 #endif
-                g_restoreStarted.store(now, std::memory_order_release);
+                g_restoreStarted.store(pending != 0 ? now : 0, std::memory_order_release);
                 g_framesFrom.store(now, std::memory_order_relaxed);
                 g_probingSince.store(now, std::memory_order_release);
                 BeginScreen();
+                g_wake.notify_all();
             }
             return RE::BSEventNotifyControl::kContinue;
         }
@@ -2110,21 +2528,30 @@ namespace {
             const bool otherThread = drewJustNow && g_otherThreadPresents.load(std::memory_order_relaxed) != elsewhere;
             if (!replaced && !otherThread) continue;  // the game is not drawing: minimised, or inside a long load
             g_presentLost.store(true, std::memory_order_release);
+            g_wake.notify_all();
+            std::vector<Extracted> toFree;
+            std::deque<Ready> readyToFree;
             std::size_t abandoned = 0;
             {
                 std::scoped_lock lock(g_lock);
                 std::vector<RecordPtr> records;
+                records.reserve(g_records.size());
                 for (const auto& entry : g_records) records.push_back(entry.second);
+                toFree.reserve(records.size());
                 for (const auto& record : records) {
                     record->dead = true;
-                    FinishLocked(record);
+                    Extracted extracted;
+                    FinishLocked(record, extracted);
+                    toFree.push_back(std::move(extracted));
                 }
                 abandoned = records.size();
-                g_ready.clear();
+                readyToFree.swap(g_ready);
                 g_drawnFirst.clear();
                 g_shownFirst.clear();
                 g_waiting.clear();
             }
+            for (auto& item : toFree) ReleaseExtracted(item);
+            readyToFree.clear();
             SKSE::log::warn("[stream] the game no longer presents through the hooked swap chain ({}): textures load whole from here on, and {} that loaded small stay small",
                             replaced ? "it was replaced"s
                                      : std::format("thread {} presents it while thread {} draws", g_otherPresentThread.load(std::memory_order_relaxed), g_drawThread.load(std::memory_order_relaxed)),
@@ -2340,6 +2767,8 @@ namespace {
             std::size_t unindexed = 0;
             std::error_code walkError;
             for (const auto& file : std::filesystem::directory_iterator(data, walkError)) {
+                std::error_code typeError;
+                if (!file.is_regular_file(typeError)) continue;
                 auto extension = file.path().extension().wstring();
                 for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
                 if (extension != L".bsa") continue;
@@ -2371,6 +2800,8 @@ namespace {
         std::uint64_t unreadReach = 0;
         std::error_code error;
         for (const auto& file : std::filesystem::directory_iterator(data, error)) {
+            std::error_code typeError;
+            if (!file.is_regular_file(typeError)) continue;
             auto extension = file.path().extension().wstring();
             for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
             if (extension != L".bsa") continue;
@@ -2407,119 +2838,175 @@ namespace {
         if (!fillItems.empty()) FillCache(*published, std::move(fillItems));
     }
 
-    // Gives the archive entries of a set's paths a bit in the path table, which is built at start-up and most likely before
-    // the set. Returns how many entries got it. Entries are matched by offset and size: another archive's entry at the
-    // same offset and size gets the bit too, which only means it loads whole, or comes first on a loading screen.
-    std::size_t MarkInArchives(const LoadScreenTextures::Set& a_set, std::uint8_t a_bit) {
-        if (a_set.empty()) return 0;
+    // Gives the archive entries of all collected paths their bits in the path table in a single BSA scan. Entries are
+    // matched by offset and size: another archive's entry at the same offset and size gets the bit too, which only means it
+    // loads whole, or comes first on a loading screen.
+    struct MarkedCounts {
+        std::size_t excluded = 0, loadScreen = 0;
+    };
+
+    MarkedCounts MarkInArchives(const PathBitMap& a_map) {
+        if (a_map.empty()) return {};
         const std::vector<ArchiveTail::PathEntry>* table = nullptr;
         for (int i = 0; i < 1200 && !(table = g_excludedPaths.load(std::memory_order_acquire)); ++i) std::this_thread::sleep_for(100ms);
-        if (!table) return 0;
+        if (!table) return {};
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         const auto data = std::filesystem::path(exe).parent_path() / "Data";
         auto& entries = *const_cast<std::vector<ArchiveTail::PathEntry>*>(table);  // made non-const by BuildIndex; only bits change
-        std::size_t marked = 0;
+        MarkedCounts marked;
         std::error_code error;
         for (const auto& file : std::filesystem::directory_iterator(data, error)) {
+            std::error_code typeError;
+            if (!file.is_regular_file(typeError)) continue;
             auto extension = file.path().extension().wstring();
             for (auto& c : extension) c = static_cast<wchar_t>(std::towlower(c));
             if (extension != L".bsa") continue;
             std::vector<ArchiveTail::PathEntry> hits;
-            const auto match = [&](std::string_view a_path) -> std::uint8_t { return a_set.contains(a_path) ? 1 : 0; };
+            const auto match = [&](std::string_view a_path) -> std::uint8_t {
+                const auto it = a_map.find(a_path);
+                return it != a_map.end() ? it->second : 0;
+            };
             if (!ArchiveTail::AddArchivePaths(file.path(), match, hits)) continue;
             for (const auto& hit : hits) {
                 if (hit.match == 0) continue;
                 auto it = std::lower_bound(entries.begin(), entries.end(), hit.offset, [](const auto& a_entry, std::uint32_t a_offset) { return a_entry.offset < a_offset; });
                 for (; it != entries.end() && it->offset == hit.offset; ++it) {
                     if (it->size != hit.size) continue;
-                    std::atomic_ref<std::uint8_t>(it->match).fetch_or(a_bit, std::memory_order_relaxed);
-                    ++marked;
+                    std::atomic_ref<std::uint8_t>(it->match).fetch_or(hit.match, std::memory_order_relaxed);
+                    if (hit.match & kExcludedBit) ++marked.excluded;
+                    if (hit.match & kLoadScreenBit) ++marked.loadScreen;
                 }
             }
         }
         return marked;
     }
 
-    // ── Loading screens ──────────────────────────────────────────────────────
-    //
-    // Reads every loading screen's model and marks the textures it names, wherever the mod keeps them: they load small like
-    // any other, but their full versions are fetched while a loading screen is up, when everything else waits for it to end.
-    // World objects that share them keep loading small. Once, after data load, on a thread of its own. Named textures are
-    // matched by PathBits from then on; archive entries, whose textures often come without a name, get the bit in the path
-    // table, which is patched in place when it was built before the set existed (and built with it otherwise).
-    void CollectLoadScreenTextures() {
-        const auto started = Qpc();
-        auto* handler = RE::TESDataHandler::GetSingleton(false);
-        if (!handler) return;
-        std::unordered_set<std::string> models;
-        std::size_t screens = 0;
-        for (auto* screen : handler->GetFormArray<RE::TESLoadScreen>()) {
-            if (!screen || !screen->loadNIFData || !screen->loadNIFData->loadNIF) continue;
-            ++screens;
-            // A loading screen's model is a static object; its model is a base at a fixed place, so no RTTI cast is
-            // needed (the game's RTTI addresses are among what 1.7 moved).
-            auto* bound = screen->loadNIFData->loadNIF;
-            if (bound->GetFormType() != RE::FormType::Static) continue;
-            const RE::TESModel* model = static_cast<RE::TESObjectSTAT*>(bound);
-            const char* path = model->GetModel();
-            if (!path || !*path) continue;
-            std::string nif;
-            for (const char* c = path; *c; ++c) nif.push_back(*c == '/' ? '\\' : *c >= 'A' && *c <= 'Z' ? static_cast<char>(*c + 32) : *c);
-            models.insert(nif.starts_with("meshes\\") ? nif : "meshes\\" + nif);
-        }
+    // A form's model path as the game opens it: lower case, backslashes, under meshes\.
+    std::string ModelPath(const char* a_path) {
+        std::string nif;
+        for (const char* c = a_path; *c; ++c) nif.push_back(*c == '/' ? '\\' : *c >= 'A' && *c <= 'Z' ? static_cast<char>(*c + 32) : *c);
+        return nif.starts_with("meshes\\") ? nif : "meshes\\" + nif;
+    }
 
-        auto* shown = new LoadScreenTextures::Set;  // never freed: read without a lock for the rest of the game
+    // Adds the textures the models name to a_out with a_bit set. Returns how many models could be read and how many distinct textures were found.
+    std::pair<std::size_t, std::size_t> ReadModelTextures(const std::unordered_set<std::string>& a_models, PathBitMap& a_out, std::uint8_t a_bit) {
         std::vector<std::uint8_t> bytes;
         std::vector<std::string> found;
-        std::size_t read = 0;
-        for (const auto& model : models) {
+        std::size_t read = 0, added = 0;
+        for (const auto& model : a_models) {
             RE::BSResourceNiBinaryStream stream(model);
             if (!stream.good() || !stream.stream) continue;
             const auto size = stream.stream->totalSize;
-            if (size == 0 || size > (32u << 20)) continue;  // no loading screen model is this large
+            if (size == 0 || size > (32u << 20)) continue;  // no loading screen or grass model is this large
             bytes.resize(size);
             if (!stream.read(bytes.data(), size)) continue;
             ++read;
             found.clear();
             LoadScreenTextures::FromNif(bytes, found);
-            for (auto& texture : found) shown->insert(std::move(texture));
-        }
-        g_loadScreenTextures.store(shown, std::memory_order_release);
-        SKSE::log::info("[stream] loading screens: {} in the load order, {} models read, {} textures they show come first while one is up, in {:.0f} ms", screens, read, shown->size(),
-                        1000.0 * QpcSeconds(Qpc() - started));
-        if (const auto marked = MarkInArchives(*shown, kLoadScreenBit); marked != 0) SKSE::log::info("[stream] loading screens: {} of their textures are in archives", marked);
-    }
-
-    // ── Face tints ───────────────────────────────────────────────────────────
-    //
-    // Reads every race's tint masks, for both sexes, from the load order: whatever folder a race mod keeps them in, they
-    // load whole (PathBits), and so do their archive entries. Once, after data load, before any face is built.
-    void CollectTintMasks() {
-        const auto started = Qpc();
-        auto* handler = RE::TESDataHandler::GetSingleton(false);
-        if (!handler) return;
-        auto* masks = new LoadScreenTextures::Set;  // never freed: read without a lock for the rest of the game
-        std::size_t races = 0;
-        for (auto* race : handler->GetFormArray<RE::TESRace>()) {
-            if (!race) continue;
-            bool named = false;
-            for (const auto* face : race->faceRelatedData) {
-                if (!face || !face->tintMasks) continue;
-                for (const auto* tint : *face->tintMasks) {
-                    const char* path = tint ? tint->texture.file.textureName.c_str() : nullptr;
-                    if (!path || !*path) continue;
-                    if (auto normalized = LoadScreenTextures::Normalize(path); !normalized.empty()) {
-                        masks->insert(std::move(normalized));
-                        named = true;
-                    }
+            for (auto& texture : found) {
+                auto& bits = a_out[std::move(texture)];
+                if ((bits & a_bit) == 0) {
+                    bits |= a_bit;
+                    ++added;
                 }
             }
-            races += named ? 1 : 0;
         }
-        g_tintMasks.store(masks, std::memory_order_release);
-        SKSE::log::info("[stream] face tints: {} races name {} tint masks, which load whole, in {:.0f} ms", races, masks->size(), 1000.0 * QpcSeconds(Qpc() - started));
-        if (const auto marked = MarkInArchives(*masks, kExcludedBit); marked != 0) SKSE::log::info("[stream] face tints: {} of their masks are in archives", marked);
+        return {read, added};
+    }
+
+    // ── Race tint masks, grass textures, and loading screen textures ─────────
+    //
+    // Collected once after data load into a single lookup table, then patched into the BSA path table in one pass.
+    void CollectAllAndMark() {
+        auto* handler = RE::TESDataHandler::GetSingleton(false);
+        if (!handler) return;
+        auto* map = new PathBitMap;  // never freed: read without a lock for the rest of the game
+
+        try {
+            const auto started = Qpc();
+            std::size_t races = 0, masks = 0;
+            for (auto* race : handler->GetFormArray<RE::TESRace>()) {
+                if (!race) continue;
+                bool named = false;
+                for (const auto* face : race->faceRelatedData) {
+                    if (!face || !face->tintMasks) continue;
+                    for (const auto* tint : *face->tintMasks) {
+                        const char* path = tint ? tint->texture.file.textureName.c_str() : nullptr;
+                        if (!path || !*path) continue;
+                        if (auto normalized = LoadScreenTextures::Normalize(path); !normalized.empty()) {
+                            auto& bits = (*map)[std::move(normalized)];
+                            if ((bits & kExcludedBit) == 0) {
+                                bits |= kExcludedBit;
+                                ++masks;
+                            }
+                            named = true;
+                        }
+                    }
+                }
+                races += named ? 1 : 0;
+            }
+            SKSE::log::info("[stream] face tints: {} races name {} tint masks, which load whole, in {:.0f} ms", races, masks, 1000.0 * QpcSeconds(Qpc() - started));
+        } catch (...) {
+            SKSE::log::warn("[stream] the races' tint masks could not be read; a face built before its masks sharpen can look pixelated until it is built again");
+        }
+
+        try {
+            const auto started = Qpc();
+            std::unordered_set<std::string> models;
+            std::size_t forms = 0;
+            for (auto* grass : handler->GetFormArray<RE::TESGrass>()) {
+                if (!grass) continue;
+                ++forms;
+                const char* path = static_cast<const RE::TESModel*>(grass)->GetModel();
+                if (path && *path) models.insert(ModelPath(path));
+            }
+            const auto [read, count] = ReadModelTextures(models, *map, kExcludedBit);
+            SKSE::log::info("[stream] grass: {} forms, {} of their {} models read, {} textures, which load whole, in {:.0f} ms", forms, read, models.size(), count,
+                            1000.0 * QpcSeconds(Qpc() - started));
+        } catch (...) {
+            SKSE::log::warn("[stream] the grass forms' textures could not be read; complex grass outside the excluded folders can show its normal map until it sharpens");
+        }
+
+        std::size_t loadScreenCount = 0;
+        try {
+#ifdef FASTER_TEXTURES_BENCH
+            LogGrassForms();
+#endif
+            const auto started = Qpc();
+            std::unordered_set<std::string> models;
+            std::size_t screens = 0;
+            for (auto* screen : handler->GetFormArray<RE::TESLoadScreen>()) {
+                if (!screen || !screen->loadNIFData || !screen->loadNIFData->loadNIF) continue;
+                ++screens;
+                // A loading screen's model is a static object; its model is a base at a fixed place, so no RTTI cast is
+                // needed (the game's RTTI addresses are among what 1.7 moved).
+                auto* bound = screen->loadNIFData->loadNIF;
+                if (bound->GetFormType() != RE::FormType::Static) continue;
+                const RE::TESModel* model = static_cast<RE::TESObjectSTAT*>(bound);
+                const char* path = model->GetModel();
+                if (!path || !*path) continue;
+                models.insert(ModelPath(path));
+            }
+            const auto [read, count] = ReadModelTextures(models, *map, kLoadScreenBit);
+            loadScreenCount = count;
+            SKSE::log::info("[stream] loading screens: {} in the load order, {} models read, {} textures they show come first while one is up, in {:.0f} ms", screens, read, count,
+                            1000.0 * QpcSeconds(Qpc() - started));
+        } catch (const std::exception& error) {
+            SKSE::log::warn("[stream] the loading screens' textures could not be read ({}); what they show sharpens once the loading screen ends", error.what());
+        } catch (...) {
+            SKSE::log::warn("[stream] the loading screens' textures could not be read; what they show sharpens once the loading screen ends");
+        }
+
+        g_pathBitMap.store(map, std::memory_order_release);
+        if (loadScreenCount != 0) g_hasLoadScreenTextures.store(true, std::memory_order_release);
+        try {
+            const auto marked = MarkInArchives(*map);
+            if (marked.excluded != 0 || marked.loadScreen != 0)
+                SKSE::log::info("[stream] marked in archives: {} excluded (face tints and grass), {} loading-screen textures", marked.excluded, marked.loadScreen);
+        } catch (...) {
+            SKSE::log::warn("[stream] collected texture paths could not be marked in the archive table");
+        }
     }
 }
 
@@ -2640,23 +3127,7 @@ void Streamer::OnDataLoaded() {
         std::thread(Worker, w).detach();
     }
     std::thread(WatchPresent, swapChain).detach();
-    std::thread([] {
-        try {
-            CollectTintMasks();  // first: a save can be loaded, and its faces built, at any moment from here
-        } catch (...) {
-            SKSE::log::warn("[stream] the races' tint masks could not be read; a face built before its masks sharpen can look pixelated until it is built again");
-        }
-        try {
-#ifdef FASTER_TEXTURES_BENCH
-            LogGrassForms();
-#endif
-            CollectLoadScreenTextures();
-        } catch (const std::exception& error) {
-            SKSE::log::warn("[stream] the loading screens' textures could not be read ({}); what they show sharpens once the loading screen ends", error.what());
-        } catch (...) {
-            SKSE::log::warn("[stream] the loading screens' textures could not be read; what they show sharpens once the loading screen ends");
-        }
-    }).detach();
+    std::thread([] { CollectAllAndMark(); }).detach();
     g_streaming.store(true, std::memory_order_release);
     SKSE::log::info("[stream] loading textures small first: up to {} top mips, sides of at least {}, {} KiB saved at least, {} workers",
                     g_settings.skipMips, g_settings.minEdge, g_settings.minSavedBytes >> 10, g_settings.upgradeWorkers);
@@ -2684,22 +3155,11 @@ void Streamer::SetSmallFirst(bool a_loadingScreens, bool a_on) {
 Streamer::CacheChoice Streamer::SavedCacheChoice() {
     std::scoped_lock lock(g_choicesLock);
     if (g_pendingChoices.cache) return *g_pendingChoices.cache;
-    CSimpleIniA mcm;
-    mcm.SetUnicode();
-    mcm.LoadFile(kChoicesFile);
-    CacheChoice choice;
-    if (const auto location = mcm.GetLongValue("Streamer", "iCacheLocation", -1); location >= 0) {
-        choice.location = static_cast<int>(std::min<long>(location, 2));
-        choice.folder = mcm.GetValue("Streamer", "sCacheFolder", "");
-        return choice;
-    }
-    // No choice made in a menu: the SKSE ini's folder, if it names one.
-    CSimpleIniA ini;
-    ini.SetUnicode();
-    ini.LoadFile("Data/SKSE/Plugins/FasterTextures.ini");
-    choice.folder = ini.GetValue("Streamer", "CacheFolder", "");
-    choice.location = choice.folder.empty() ? 0 : 2;
-    return choice;
+    return g_savedCacheChoice;
+}
+
+std::uint32_t Streamer::CacheChoiceRevision() {
+    return g_cacheChoiceRevision.load(std::memory_order_acquire);
 }
 
 void Streamer::SetCacheChoice(const CacheChoice& a_choice) {
@@ -2708,6 +3168,8 @@ void Streamer::SetCacheChoice(const CacheChoice& a_choice) {
     {
         std::scoped_lock lock(g_choicesLock);
         g_pendingChoices.cache = a_choice;
+        g_savedCacheChoice = a_choice;
+        g_cacheChoiceRevision.fetch_add(1, std::memory_order_release);
     }
     SaveChoicesLater();
 }

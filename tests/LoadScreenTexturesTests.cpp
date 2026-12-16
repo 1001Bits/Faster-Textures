@@ -25,6 +25,8 @@ int main() {
     Require(Normalize("Textures/TESL-LoadingScreens/lg-cardart-alchemy.DDS") == "textures\\tesl-loadingscreens\\lg-cardart-alchemy.dds", "normalize: case and slashes");
     Require(Normalize("Data\\Textures\\a\\b.dds") == "textures\\a\\b.dds", "normalize: data\\ prefix");
     Require(Normalize("addonmain\\on-load-the_tangle.dds") == "textures\\addonmain\\on-load-the_tangle.dds", "normalize: textures\\ added");
+    Require(Normalize("  .\\\\Data\\\\Textures//a\\\\b.dds  \t") == "textures\\a\\b.dds", "normalize: double slashes, .\\ prefix, and spaces");
+    Require(Normalize("\\\\textures\\\\a\\\\b.dds") == "textures\\a\\b.dds", "normalize: repeated leading backslashes");
     Require(Normalize("meshes\\x.nif").empty() && Normalize(".dds").empty(), "normalize: not a texture");
 
     // A NIF-like block: a texture set with a diffuse and a normal map, between binary fields, one length byte printable.

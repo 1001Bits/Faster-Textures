@@ -260,6 +260,8 @@ namespace {
         Require(mips.size() == 13 && mips[0].offset == 148 && mips[0].slicePitch == (4096u * 2048u), "first mip");
         Require(mips[1].offset == 148 + (4096ull * 2048ull) && mips[1].rowPitch == 1024u * 2u * 4u, "second mip");
         Require(mips[2].offset == plan->tailOffset, "the plan starts where the third mip starts");
+        std::array<MipTail::Mip, 16> stackMips{};
+        Require(MipTail::FillMips(*info, stackMips) == 13 && stackMips[0].offset == mips[0].offset && stackMips[12].offset == mips[12].offset, "FillMips matches MipsOf");
     }
 
     // ── From an archive file ────────────────────────────────────────────────
@@ -331,7 +333,7 @@ namespace {
             Require(otherHead.has_value(), "linked entry head read");
             Require(!MipTail::CanSkip(otherHead->frame, plan->tailOffset), "a linked entry cannot be skipped into");
 
-            // A full texture, read from the archive without the game's stream: both layouts.
+            // A full texture, read from the archive without the game's stream: both layouts, plus direct frame overload & reuse after error.
             Bytes whole(content.size(), 0);
             Require(ArchiveTail::ReadEntry(*located, *head, whole.data()) && whole == content, "a repacked entry read whole");
             std::fill(whole.begin(), whole.end(), std::uint8_t{0});
@@ -339,6 +341,9 @@ namespace {
             auto shorter = *otherHead;
             shorter.original -= 1;
             Require(!ArchiveTail::ReadEntry(*other, shorter, whole.data()), "an entry larger than its header says is refused");
+            std::fill(whole.begin(), whole.end(), std::uint8_t{0});
+            Require(ArchiveTail::ReadEntry(located->handle, located->offset + 4, located->bytes - 4, head->original, whole.data()) && whole == content,
+                    "direct ReadEntry still succeeds after an error (thread_local dctx reset)");
         }
         {
             // The same offset in two archives: only a size that tells them apart will do.
@@ -420,6 +425,14 @@ namespace {
         Require(ArchiveTail::LookUp(entries, stored[0].first, stored[0].second, 1, std::uint64_t{stored[0].first} + stored[0].second - 1) == Answer::kYes,
                 "an unread archive too small to hold the entry changes nothing");
         Require(ArchiveTail::LookUp(entries, stored[0].first, stored[0].second, 2) == Answer::kNo, "a bit the test did not set does not count");
+        {
+            std::vector<ArchiveTail::PathEntry> multi = entries;
+            multi[2].match = 4;  // loadscreen bit only
+            const auto pair = ArchiveTail::LookUpTwo(multi, stored[2].first, stored[2].second, 1, 4);
+            Require(pair.first == Answer::kNo && pair.second == Answer::kYes, "LookUpTwo evaluates two masks in one search");
+            const auto pairZero = ArchiveTail::LookUpTwo(multi, stored[0].first, stored[0].second, 1, 0);
+            Require(pairZero.first == Answer::kYes && pairZero.second == Answer::kUnknown, "LookUpTwo with zero second mask");
+        }
 
         auto clash = entries;
         clash.push_back({stored[2].first, stored[2].second, true});
@@ -467,8 +480,10 @@ namespace {
             const auto skip = static_cast<std::uint32_t>(1 + name.size());
             auto located = ArchiveTail::Locate(index, at, stored);
             Require(located && located->offset == at + skip && located->bytes == stored - skip, "from the record offset, past the name");
+            Require(ArchiveTail::ReadEmbeddedName(*located) == name, "ReadEmbeddedName reads the embedded path");
             located = ArchiveTail::Locate(index, at + skip, stored - skip);
             Require(located && located->offset == at + skip, "from past the name");
+            Require(ArchiveTail::ReadEmbeddedName(*located) == name, "ReadEmbeddedName works when located past the name too");
             const auto head = ArchiveTail::ReadHead(*located);
             Require(head && head->original == original, "head past the name");
         }

@@ -90,21 +90,27 @@ namespace MipTail {
         std::uint32_t rowPitch{}, slicePitch{};
     };
 
-    inline std::vector<Mip> MipsOf(const SkyrimSource::Info& a_file) {
+    inline std::size_t FillMips(const SkyrimSource::Info& a_file, std::span<Mip> a_out) {
+        const auto count = std::min<std::size_t>(a_file.mips, a_out.size());
         const auto format = static_cast<std::uint8_t>(a_file.format);
         const auto block = TextureFormat::BlockBytes(format);
-        std::vector<Mip> mips(a_file.mips);
         std::uint64_t offset = a_file.offset;
         auto width = a_file.width, height = a_file.height;
-        for (auto& mip : mips) {
+        for (std::size_t i = 0; i < count; ++i) {
             const auto bytes = TextureFormat::MipBytes(format, width, height);
-            mip.offset = offset;
-            mip.slicePitch = static_cast<std::uint32_t>(bytes);
-            mip.rowPitch = block ? ((width + 3u) >> 2) * block : (TextureFormat::BitsPerPixel(format) * width + 7u) >> 3;
+            a_out[i].offset = offset;
+            a_out[i].slicePitch = static_cast<std::uint32_t>(bytes);
+            a_out[i].rowPitch = block ? ((width + 3u) >> 2) * block : (TextureFormat::BitsPerPixel(format) * width + 7u) >> 3;
             offset += bytes;
             width = std::max(width >> 1, 1u);
             height = std::max(height >> 1, 1u);
         }
+        return count;
+    }
+
+    inline std::vector<Mip> MipsOf(const SkyrimSource::Info& a_file) {
+        std::vector<Mip> mips(a_file.mips);
+        FillMips(a_file, mips);
         return mips;
     }
 
@@ -184,8 +190,8 @@ namespace MipTail {
         const std::uint64_t firstWanted = a_from / a_h.blockMax;
         const auto lastBlock = static_cast<std::uint32_t>(a_total - (count - 1) * a_h.blockMax);
 
-        std::vector<Lz4Blocks::Block> chain;
-        std::vector<std::uint8_t> temp;
+        thread_local std::vector<Lz4Blocks::Block> chain;
+        thread_local std::vector<std::uint8_t> temp;
         for (std::size_t start = 0; start + need * 5 <= end; ++start) {
             std::uint32_t word{};
             std::memcpy(&word, a_window + start, 4);
