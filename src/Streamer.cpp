@@ -2503,12 +2503,17 @@ namespace {
     // while the game goes on drawing (its swap chain replaced by another of a class
     // that was not hooked, or presented from another thread), none would arrive:
     // from then on textures load whole, and what was waiting is let go.
+    // A loading screen is presented by a thread of its own while the game's stands
+    // still, and the first frame after a long one can take seconds, drawn but not yet
+    // presented: neither counts, so the quiet time starts when a loading screen ends
+    // and a loss is only taken as one when the next check still finds it.
     void WatchPresent(IDXGISwapChain* a_hooked) {
         constexpr auto kQuiet = std::chrono::seconds(10);
         auto seen = g_gamePresents.load(std::memory_order_relaxed);
         auto elsewhere = g_otherThreadPresents.load(std::memory_order_relaxed);
         auto lastSeen = std::chrono::steady_clock::now();
         auto draws = g_lightingDraws.load(std::memory_order_relaxed);
+        bool suspected = false;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             const auto now = std::chrono::steady_clock::now();
@@ -2516,17 +2521,25 @@ namespace {
             const bool drewJustNow = drawsNow != draws;
             draws = drawsNow;
             const auto presents = g_gamePresents.load(std::memory_order_relaxed);
-            if (presents != seen) {
+            if (presents != seen || g_loading.load(std::memory_order_acquire)) {
                 seen = presents;
                 elsewhere = g_otherThreadPresents.load(std::memory_order_relaxed);
                 lastSeen = now;
+                suspected = false;
                 continue;
             }
             if (now - lastSeen < kQuiet) continue;
             const bool replaced = GameSwapChain() != a_hooked;
             // Skyrim VR has a thread of its own that goes on presenting this swap chain while the game's stands still.
             const bool otherThread = drewJustNow && g_otherThreadPresents.load(std::memory_order_relaxed) != elsewhere;
-            if (!replaced && !otherThread) continue;  // the game is not drawing: minimised, or inside a long load
+            if (!replaced && !otherThread) {  // the game is not drawing: minimised, or inside a long load
+                suspected = false;
+                continue;
+            }
+            if (!suspected) {  // one long frame is not a lost hook
+                suspected = true;
+                continue;
+            }
             g_presentLost.store(true, std::memory_order_release);
             g_wake.notify_all();
             std::vector<Extracted> toFree;
