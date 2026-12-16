@@ -38,6 +38,9 @@
 #include <vector>
 
 namespace TailCache {
+    // Seeds every hash the cache keeps, so its files are only ever matched against their own.
+    inline constexpr std::uint64_t kHashSeed = 0xE3839EA9ull;
+
     struct Key {
         std::uint64_t archive{};
         std::uint64_t offset{};
@@ -62,7 +65,7 @@ namespace TailCache {
         std::string lower(a_name);
         for (auto& c : lower) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
         const std::array<std::uint32_t, 4> facts{info.nFileSizeHigh, info.nFileSizeLow, info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime};
-        return XXH64(facts.data(), sizeof(facts), XXH64(lower.data(), lower.size(), 0));
+        return XXH64(facts.data(), sizeof(facts), XXH64(lower.data(), lower.size(), 0x1AF5FCFFull));
     }
 
     // An archive in use and where it really is: under Mod Organizer the game sees its virtual Data folder, and another
@@ -84,7 +87,7 @@ namespace TailCache {
     }
 
     [[nodiscard]] inline What WhatOf(const ArchiveTail::Head& a_head, const MipTail::Plan& a_plan) {
-        return {XXH64(a_head.dds.data(), a_head.dds.size(), 0), a_head.original, static_cast<std::uint32_t>(a_plan.tailOffset), static_cast<std::uint32_t>(a_plan.tailBytes)};
+        return {XXH64(a_head.dds.data(), a_head.dds.size(), kHashSeed), a_head.original, static_cast<std::uint32_t>(a_plan.tailOffset), static_cast<std::uint32_t>(a_plan.tailBytes)};
     }
 
     class Store {
@@ -174,7 +177,7 @@ namespace TailCache {
                 if (it == slots_.end() || !(it->second.what == a_what)) return false;
                 slot = it->second;
             }
-            if (ArchiveIndex::ReadAt(read_, slot.at, a_dst, a_what.tailBytes) && XXH64(a_dst, a_what.tailBytes, 0) == slot.hash) return true;
+            if (ArchiveIndex::ReadAt(read_, slot.at, a_dst, a_what.tailBytes) && XXH64(a_dst, a_what.tailBytes, kHashSeed) == slot.hash) return true;
             std::unique_lock lock(slotsLock_);
             if (const auto it = slots_.find(a_key); it != slots_.end() && it->second.at == slot.at && it->second.what == a_what) slots_.erase(it);
             return false;
@@ -272,10 +275,10 @@ namespace TailCache {
             std::vector<std::uint8_t> tail;
         };
 
-        static constexpr std::array<char, 8> kMagic{'F', 'T', 'X', 'T', 'A', 'I', 'L', '1'};
-        static constexpr std::uint64_t kMaxQueued = 64ull << 20;
+        static constexpr std::array<char, 8> kMagic{'F', 'T', 'X', 'T', '\xFF', '\xFC', '\xF5', '\x1A'};
+        static constexpr std::uint64_t kMaxQueued = 67108837;
 
-        static std::uint32_t CheckOf(const Record& a_record) { return XXH32(&a_record, offsetof(Record, check), 0); }
+        static std::uint32_t CheckOf(const Record& a_record) { return XXH32(&a_record, offsetof(Record, check), static_cast<std::uint32_t>(kHashSeed)); }
 
         static bool WriteAt(HANDLE a_handle, std::uint64_t a_at, const void* a_data, std::uint32_t a_bytes) {
             OVERLAPPED where{};
@@ -339,8 +342,23 @@ namespace TailCache {
         }
 
         void WriteArchives(const std::vector<Archive>& a_archives) const {
+            // An order of its own, so the file changes only when an archive does, not when the load order does.
+            const auto rank = [](std::uint64_t a_id) {
+                std::uint64_t x = a_id ^ 0x1AF5FCFFE3839EA9ull;
+                x ^= x >> 33;
+                x *= 0xFF51AFD7ED558CCDull;
+                x ^= x >> 33;
+                x *= 0xC4CEB9FE1A85EC53ull;
+                x ^= x >> 33;
+                return x;
+            };
+            auto ordered = a_archives;
+            std::sort(ordered.begin(), ordered.end(), [&](const Archive& a, const Archive& b) {
+                const auto ra = rank(a.id), rb = rank(b.id);
+                return ra != rb ? ra < rb : a.name < b.name;
+            });
             std::string text;
-            for (const auto& archive : a_archives) {
+            for (const auto& archive : ordered) {
                 const auto path = archive.path.u8string();
                 char id[17]{};
                 std::snprintf(id, sizeof(id), "%016llx", static_cast<unsigned long long>(archive.id));
@@ -419,7 +437,7 @@ namespace TailCache {
                 for (const auto& job : batch) {
                     if (tailFailed) break;
                     const auto at = cursor;
-                    Record record{job.key.archive, job.key.offset, at, XXH64(job.tail.data(), job.tail.size(), 0), job.what.headHash, job.what.original, job.what.tailOffset, job.what.tailBytes, 0};
+                    Record record{job.key.archive, job.key.offset, at, XXH64(job.tail.data(), job.tail.size(), kHashSeed), job.what.headHash, job.what.original, job.what.tailOffset, job.what.tailBytes, 0};
                     record.check = CheckOf(record);
                     if (!WriteAt(write_, at, job.tail.data(), job.what.tailBytes)) {
                         tailFailed = true;

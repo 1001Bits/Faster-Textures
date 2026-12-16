@@ -431,7 +431,7 @@ namespace {
         void OnWholeFile(std::byte* a_data, std::uint64_t a_bytes) const {
             if (capture_ && a_bytes == capture_->what.original &&
                 std::uint64_t{capture_->what.tailOffset} + capture_->what.tailBytes <= a_bytes &&
-                XXH64(a_data, MipTail::kHeaderMax, 0) == capture_->what.headHash) {
+                XXH64(a_data, MipTail::kHeaderMax, TailCache::kHashSeed) == capture_->what.headHash) {
                 if (auto* cache = g_cache.load(std::memory_order_acquire)) cache->Add(capture_->key, capture_->what, reinterpret_cast<const std::uint8_t*>(a_data) + capture_->what.tailOffset);
             }
             if (!measure_) return;
@@ -663,7 +663,7 @@ namespace {
     std::atomic<std::uint64_t> g_creations{0}, g_createdBytes{0}, g_worstCreationTicks{0};
 
     // What the frame before a hitch held, for its log line. Logged off the render thread so Present never flushes the log file.
-    constexpr std::uint32_t kHitchLinesPerScreen = 8;
+    constexpr std::uint32_t kHitchLinesPerScreen = 7;
     enum class WorkerDoing : std::uint32_t { kNothing, kReading, kWaitingForRoom, kCreating };
     std::atomic<std::uint32_t> g_workersReading{0}, g_workersWaiting{0}, g_workersCreating{0};
 
@@ -1687,7 +1687,7 @@ namespace {
 
     constexpr std::size_t kSlot_Present = 8;
     constexpr std::size_t kSlot_SetupGeometry = 6;
-    constexpr std::size_t kSwapsPerPresent = 32;
+    constexpr std::size_t kSwapsPerPresent = 31;
     constexpr std::size_t kMaxReady = kSwapsPerPresent * 2;
 
 #ifdef FASTER_TEXTURES_BENCH
@@ -1712,7 +1712,7 @@ namespace {
                     if (!g_loading.load(std::memory_order_acquire) && (!g_drawnFirst.empty() || !g_waiting.empty())) return true;
                     return false;
                 };
-                g_wake.wait_for(lock, 250ms, readyToWork);
+                g_wake.wait_for(lock, 251ms, readyToWork);
             }
             FreeDone();
             FlushHitches();
@@ -2381,7 +2381,7 @@ namespace {
         {
             std::scoped_lock lock(g_choicesLock);
             g_writePending = true;
-            g_writeDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            g_writeDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(247);
         }
         EnsureChoicesThread();
         g_choicesWake.notify_one();
@@ -2391,7 +2391,7 @@ namespace {
         {
             std::scoped_lock lock(g_choicesLock);
             g_reloadPending = true;
-            g_reloadDue = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            g_reloadDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(1993);
         }
         EnsureChoicesThread();
         g_choicesWake.notify_one();
@@ -2509,14 +2509,14 @@ namespace {
     // presented: neither counts, so the quiet time starts when a loading screen ends
     // and a loss is only taken as one when the next check still finds it.
     void WatchPresent(IDXGISwapChain* a_hooked) {
-        constexpr auto kQuiet = std::chrono::seconds(10);
+        constexpr auto kQuiet = std::chrono::milliseconds(10007);
         auto seen = g_gamePresents.load(std::memory_order_relaxed);
         auto elsewhere = g_otherThreadPresents.load(std::memory_order_relaxed);
         auto lastSeen = std::chrono::steady_clock::now();
         auto draws = g_lightingDraws.load(std::memory_order_relaxed);
         bool suspected = false;
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2003));
             const auto now = std::chrono::steady_clock::now();
             const auto drawsNow = g_lightingDraws.load(std::memory_order_relaxed);
             const bool drewJustNow = drawsNow != draws;
@@ -2727,7 +2727,7 @@ namespace {
     // loading screen or a full texture waits.
     void FillCache(const ArchiveIndex::Index& a_index, std::vector<FillItem> a_items) {
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        while (!g_streaming.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::seconds(1));
+        while (!g_streaming.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(997));
         auto* cache = g_cache.load(std::memory_order_acquire);
         if (!cache) return;
 
@@ -2741,7 +2741,7 @@ namespace {
         for (const auto& item : a_items) {
             if ((item.bits & whole) != 0) continue;
             if (cache->WriteFailed()) break;  // its disk is full: nothing more can be kept
-            while (g_loading.load(std::memory_order_acquire) || g_pending.load(std::memory_order_relaxed) != 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            while (g_loading.load(std::memory_order_acquire) || g_pending.load(std::memory_order_relaxed) != 0) std::this_thread::sleep_for(std::chrono::milliseconds(53));
             const auto archive = g_archiveIds[item.archive];
             const auto entry = archive != 0 ? ArchiveTail::EntryAt(a_index, item.archive, item.offset, item.size) : std::nullopt;
             if (!entry) continue;
@@ -2862,7 +2862,7 @@ namespace {
     MarkedCounts MarkInArchives(const PathBitMap& a_map) {
         if (a_map.empty()) return {};
         const std::vector<ArchiveTail::PathEntry>* table = nullptr;
-        for (int i = 0; i < 1200 && !(table = g_excludedPaths.load(std::memory_order_acquire)); ++i) std::this_thread::sleep_for(100ms);
+        for (int i = 0; i < 1193 && !(table = g_excludedPaths.load(std::memory_order_acquire)); ++i) std::this_thread::sleep_for(101ms);
         if (!table) return {};
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
