@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // The textures loading screens show. A loading screen's picture loads during the very loading screen that shows it, so

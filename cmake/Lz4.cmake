@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 # LZ4, the version Faster Archives builds with. Only the library sources, without
 # LZ4's own CMake project, so none of its options reach the rest of the build.
 include(FetchContent)

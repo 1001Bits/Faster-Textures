@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // Measures the game's file-loading queue while cells load, with [Streamer] ProfileQueue=1. AE 1.7.104 only.

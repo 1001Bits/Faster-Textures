@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 """CPU validation against a separately extracted vanilla fixture; no game I/O."""
 import copy
 import importlib.util

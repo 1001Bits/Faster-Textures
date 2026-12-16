@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #include "SmfMenu.h"
 
 #include "Streamer.h"

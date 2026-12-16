@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // CommonLib first: it refuses to build after the Windows headers.

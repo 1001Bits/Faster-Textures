@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "GpuCompletion.h"

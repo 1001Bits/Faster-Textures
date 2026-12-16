@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // A texture's small mips kept aside, for archive entries they cannot be read

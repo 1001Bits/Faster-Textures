@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // In-process loading-screen profiler for Mode=1/2 with [Streamer] Profile=1:

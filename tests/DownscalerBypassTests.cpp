@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 // Texture Downscaler cuts textures in a hook on the device's CreateTexture2D entry (vtable slot 5). Beside it, Faster Textures
 // creates its full versions with ID3D11Device3::CreateTexture2D1, at the size Texture Downscaler would give them, so that the
 // hook does not cut them again. This checks, on this machine's d3d11.dll, that CreateTexture2D1 does not pass through slot 5.

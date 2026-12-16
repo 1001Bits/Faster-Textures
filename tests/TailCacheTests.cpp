@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 // usage: tail_cache_tests                     the store and the filler on made-up data
 //        tail_cache_tests <folder> <archive>  fills a store in <folder> from real archives,
 //                                             each tail checked against a full decode: sizes and times

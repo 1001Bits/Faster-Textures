@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 // The DDS the game is shown instead of the file, and the full texture built later,
 // on a real D3D11 device: DirectXTK's loader must accept the stand-in as a texture
 // holding exactly the kept mips, and a texture built by mip layout must match.

@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #include "SourceIdentity.h"
 #include <cstdlib>
 #include <iostream>

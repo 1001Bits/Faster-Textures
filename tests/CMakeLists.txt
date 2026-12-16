@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.23)
 project(SkyrimSourceIdentityTests LANGUAGES CXX)
 add_executable(source_identity_tests SourceIdentityTests.cpp)

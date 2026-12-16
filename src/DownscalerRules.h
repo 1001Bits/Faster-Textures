@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // The size Texture Downscaler (RoseEden30, Nexus SSE 187049) gives a texture, worked out from its ini as its page and ini

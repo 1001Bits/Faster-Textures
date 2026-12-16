@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #pragma once
 
 // Whether an object a pointer leads to still looks alive: its first word, the vtable, can be read and lies in the given
